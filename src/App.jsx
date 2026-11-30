@@ -9404,17 +9404,21 @@ const VISIT_TYPES = [
   { value: "escort", label: "Staff Escort" },
   { value: "withdrawal", label: "Withdrawal" },
 ];
-const BLANK_VISIT = { type: "patrol", mode: "anytime", count: 1, start: "", end: "", time: "" };
+const BLANK_VISIT = { type: "patrol", mode: "anytime", count: 1, start: "", end: "", time: "", durationMinutes: "" };
 const BLANK_DAY_SCHEDULE = { enabled: false, visits: [{ ...BLANK_VISIT }] };
 
+// durationMinutes (expected time on site) is stored but not consumed
+// anywhere yet — same as a site's keyCode field — ready for a future run
+// sheet/reporting feature to read, not wired up to one yet.
 function visitSummaryText(v) {
   const typeLabel = VISIT_TYPES.find((t) => t.value === v.type)?.label || v.type;
+  const duration = Number(v.durationMinutes) > 0 ? ` · ~${v.durationMinutes} min onsite` : "";
   if (v.type !== "patrol") {
-    return v.mode === "window" ? `${typeLabel} (${v.start || "?"}–${v.end || "?"})` : `${typeLabel} ${v.time || "?"}`;
+    return (v.mode === "window" ? `${typeLabel} (${v.start || "?"}–${v.end || "?"})` : `${typeLabel} ${v.time || "?"}`) + duration;
   }
-  if (v.mode === "specific") return `Patrol ${v.time || "?"}`;
+  if (v.mode === "specific") return `Patrol ${v.time || "?"}${duration}`;
   const count = v.count || 1;
-  return v.start && v.end ? `${count} patrol${count > 1 ? "s" : ""} (${v.start}–${v.end})` : `${count} patrol${count > 1 ? "s" : ""}, any time`;
+  return (v.start && v.end ? `${count} patrol${count > 1 ? "s" : ""} (${v.start}–${v.end})` : `${count} patrol${count > 1 ? "s" : ""}, any time`) + duration;
 }
 
 // One line standing in for a site's whole weekly schedule — shows the
@@ -9581,6 +9585,18 @@ function PatrolScheduleEditor({ initialSchedule, onApply }) {
                       </>
                     )}
 
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
+                      <input
+                        type="number" min={0} step={5}
+                        value={v.durationMinutes}
+                        onChange={(e) => setVisit(key, i, { durationMinutes: e.target.value })}
+                        placeholder="mins"
+                        title="Expected time on site (minutes)"
+                        style={{ ...selectStyle, width: 64 }}
+                      />
+                      <span style={{ fontSize: 11, color: "var(--text-dim)" }}>min onsite</span>
+                    </span>
+
                     <button type="button" onClick={() => removeVisit(key, i)} disabled={d.visits.length === 1} title="Remove this visit" style={{ background: "none", border: "none", color: d.visits.length === 1 ? "var(--text-dim)" : "var(--breach)", cursor: d.visits.length === 1 ? "default" : "pointer", padding: 4 }}>
                       <X size={14} />
                     </button>
@@ -9694,6 +9710,97 @@ function buildScheduleFromRow(get) {
   return schedule;
 }
 
+// A second, richer import shape: a two-sheet workbook — one sheet of
+// sites, one of schedule rows (several rows per site, each one visit
+// pattern) — matching how other patrol-management platforms export this
+// data, rather than the one-row-per-site format buildScheduleFromRow
+// above handles. Detected by sheet name; see PermanentPatrolSitesImport's
+// handleFile for where this branches off from the plain single-sheet path.
+const PATROL_SITES_SHEET_FIELDS = [
+  { key: "status", match: (h) => h === "status" },
+  { key: "name", match: (h) => h.includes("sitename") || h === "name" },
+  { key: "customer", match: (h) => h.includes("customer") || h.includes("client") },
+  { key: "address", match: (h) => h === "address" },
+  { key: "city", match: (h) => h === "city" || h.includes("suburb") },
+  { key: "state", match: (h) => h.includes("state") },
+  { key: "postcode", match: (h) => h.includes("postcode") || h.includes("postalcode") || h.includes("zip") },
+  { key: "country", match: (h) => h.includes("country") },
+  { key: "expectedMinutes", match: (h) => h.includes("expected") && h.includes("time") },
+  { key: "notes", match: (h) => h.includes("instruction") || h.includes("note") },
+];
+const PATROL_SCHEDULE_SHEET_FIELDS = [
+  { key: "status", match: (h) => h === "status" },
+  { key: "name", match: (h) => h.includes("sitename") },
+  { key: "customer", match: (h) => h.includes("customer") || h.includes("client") },
+  { key: "visitType", match: (h) => h.includes("visittype") || (h.includes("visit") && h.includes("type")) },
+  { key: "days", match: (h) => h.includes("day") },
+  { key: "startTime", match: (h) => h.includes("start") },
+  { key: "endTime", match: (h) => h.includes("end") },
+  { key: "numberOfVisits", match: (h) => h.includes("number") && h.includes("visit") },
+  { key: "expectedMinutes", match: (h) => h.includes("expected") && h.includes("time") },
+];
+
+// StartTime/EndTime in this format come through as Excel's native
+// fraction-of-a-day time serials (0.5 = noon), not "HH:MM" text — already
+// a plain "HH:MM" string is passed through as-is in case a future export
+// ever writes it that way instead.
+function excelTimeToHHMM(value) {
+  if (typeof value === "string" && /^\d{1,2}:\d{2}/.test(value.trim())) return value.trim().slice(0, 5);
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "";
+  const totalMinutes = Math.round(n * 24 * 60) % 1440;
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+// The sheet's own VisitType only ever distinguishes lockup/unlock (our
+// non-patrol types) from everything else — it doesn't separately flag a
+// single exact time vs. a window the way our editor does. That's instead
+// read off whether Start and End differ: most "specificTime" rows turn
+// out to still carry a real window (and a visit count), not one instant,
+// so this applies the same specific-vs-window rule regardless of the
+// sheet's label, which keeps every row's time data intact either way.
+function mapScheduleRowVisit(visitTypeRaw, startStr, endStr) {
+  const vt = String(visitTypeRaw || "").trim().toLowerCase();
+  const nonPatrolTypes = { lockup: "lockup", unlock: "unlock", escort: "escort", withdrawal: "withdrawal" };
+  const type = nonPatrolTypes[vt] || "patrol";
+  const isWindow = !!(startStr && endStr && startStr !== endStr);
+  if (type === "patrol") return { type, mode: isWindow ? "anytime" : "specific" };
+  return { type, mode: isWindow ? "window" : "specific" };
+}
+
+// Aggregates every (already Status=Active-filtered) schedule row matching
+// one site into that site's full weekly schedule — several rows can name
+// the same days, each contributing its own visit, which is exactly what
+// a day's visits array is for (see PATROL_WEEKDAYS's own comment above).
+function buildScheduleFromScheduleRows(rows) {
+  if (!rows.length) return null;
+  const schedule = {};
+  PATROL_WEEKDAYS.forEach(({ key }) => { schedule[key] = { enabled: false, visits: [] }; });
+  rows.forEach((r) => {
+    const start = excelTimeToHHMM(r.startTime);
+    const end = excelTimeToHHMM(r.endTime);
+    const { type, mode } = mapScheduleRowVisit(r.visitType, start, end);
+    const isWindowShape = mode === "anytime" || mode === "window";
+    const visit = {
+      ...BLANK_VISIT, type, mode,
+      count: Math.max(1, Math.min(6, Number(r.numberOfVisits) || 1)),
+      start: isWindowShape ? start : "", end: isWindowShape ? end : "",
+      time: isWindowShape ? "" : (start || end),
+      durationMinutes: r.expectedMinutes || "",
+    };
+    parseDaysCell(r.days).forEach((dayKey) => {
+      schedule[dayKey].enabled = true;
+      schedule[dayKey].visits.push({ ...visit });
+    });
+  });
+  PATROL_WEEKDAYS.forEach(({ key }) => {
+    if (!schedule[key].enabled) schedule[key] = { ...BLANK_DAY_SCHEDULE };
+  });
+  return schedule;
+}
+
 // Bulk-loads an existing spreadsheet of permanent patrol sites: each
 // row's address is forward-geocoded for its map pin (default 100m
 // geofence radius, same as a manually-placed one — see
@@ -9723,40 +9830,123 @@ function PermanentPatrolSitesImport({ zoneAreas, permanentPatrolSites, persistPe
       const XLSX = await import("xlsx");
       const buf = await file.arrayBuffer();
       const workbook = XLSX.read(buf, { type: "array" });
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
-      if (!rows.length) { setError("That file has no rows to import."); setBusy(false); return; }
 
-      const headers = Object.keys(rows[0]);
-      const fieldToHeader = {};
-      PERMANENT_PATROL_SITE_IMPORT_FIELDS.forEach(({ key, match }) => {
-        const h = headers.find((h) => match(normalizeHeader(h)));
-        if (h) fieldToHeader[key] = h;
-      });
+      // Two-sheet shape (sites + a separate schedule sheet, several rows
+      // per site) — detected by sheet name, since that's the one part of
+      // this format that isn't just a header to fuzzy-match. Falls
+      // through to the single-sheet path below for anything else.
+      const scheduleSheetName = workbook.SheetNames.find((n) => normalizeHeader(n).includes("schedule"));
+      const sitesSheetName = workbook.SheetNames.find((n) => n !== scheduleSheetName && normalizeHeader(n).includes("site"));
+      const isTwoSheetFormat = !!(scheduleSheetName && sitesSheetName);
 
       const existingKeys = new Set(permanentPatrolSites.map((r) => `${(r.name || "").trim().toLowerCase()}|${(r.address || "").trim().toLowerCase()}`));
       const seen = new Set();
       let skippedMissing = 0;
       let skippedDupe = 0;
       let geocodeFailed = 0;
-
+      let skippedInactive = 0;
+      let totalRows = 0;
       const candidates = [];
-      rows.forEach((row) => {
-        const get = (key) => (fieldToHeader[key] ? String(row[fieldToHeader[key]] ?? "").trim() : "");
-        const name = get("name");
-        const address = get("address");
-        if (!name || !address) { skippedMissing++; return; }
-        const dedupeKey = `${name.toLowerCase()}|${address.toLowerCase()}`;
-        if (existingKeys.has(dedupeKey) || seen.has(dedupeKey)) { skippedDupe++; return; }
-        seen.add(dedupeKey);
-        candidates.push({
-          name, address,
-          customer: get("customer"),
-          notes: get("notes"),
-          region: get("region"),
-          schedule: buildScheduleFromRow(get),
+
+      if (isTwoSheetFormat) {
+        const siteRows = XLSX.utils.sheet_to_json(workbook.Sheets[sitesSheetName], { defval: "" });
+        totalRows = siteRows.length;
+        const scheduleRowsRaw = XLSX.utils.sheet_to_json(workbook.Sheets[scheduleSheetName], { defval: "" });
+        if (!siteRows.length) { setError("The sites sheet has no rows to import."); setBusy(false); return; }
+
+        const siteHeaders = Object.keys(siteRows[0]);
+        const siteFieldToHeader = {};
+        PATROL_SITES_SHEET_FIELDS.forEach(({ key, match }) => {
+          const h = siteHeaders.find((h) => match(normalizeHeader(h)));
+          if (h) siteFieldToHeader[key] = h;
         });
-      });
+        const scheduleHeaders = scheduleRowsRaw.length ? Object.keys(scheduleRowsRaw[0]) : [];
+        const scheduleFieldToHeader = {};
+        PATROL_SCHEDULE_SHEET_FIELDS.forEach(({ key, match }) => {
+          const h = scheduleHeaders.find((h) => match(normalizeHeader(h)));
+          if (h) scheduleFieldToHeader[key] = h;
+        });
+        const getSchedField = (row, key) => (scheduleFieldToHeader[key] ? row[scheduleFieldToHeader[key]] : "");
+        const getSchedText = (row, key) => String(getSchedField(row, key) ?? "").trim();
+
+        // Group active schedule rows by the same (site name + customer)
+        // key used to join them to their site below.
+        const scheduleBySite = new Map();
+        scheduleRowsRaw.forEach((row) => {
+          const status = getSchedText(row, "status");
+          if (status && status.toLowerCase() !== "active") { skippedInactive++; return; }
+          const key = `${getSchedText(row, "name").toLowerCase()}|${getSchedText(row, "customer").toLowerCase()}`;
+          if (!scheduleBySite.has(key)) scheduleBySite.set(key, []);
+          scheduleBySite.get(key).push({
+            visitType: getSchedText(row, "visitType"),
+            days: getSchedText(row, "days"),
+            startTime: getSchedField(row, "startTime"),
+            endTime: getSchedField(row, "endTime"),
+            numberOfVisits: getSchedField(row, "numberOfVisits"),
+            expectedMinutes: getSchedField(row, "expectedMinutes"),
+          });
+        });
+
+        siteRows.forEach((row) => {
+          const get = (key) => (siteFieldToHeader[key] ? String(row[siteFieldToHeader[key]] ?? "").trim() : "");
+          const status = get("status");
+          if (status && status.toLowerCase() !== "active") { skippedInactive++; return; }
+          const name = get("name");
+          const streetAddress = get("address");
+          if (!name || !streetAddress) { skippedMissing++; return; }
+          const city = get("city");
+          const state = get("state");
+          const postcode = get("postcode");
+          const country = get("country");
+          const address = [streetAddress, [city, state, postcode].filter(Boolean).join(" "), country && country.toUpperCase() !== "AU" ? country : "Australia"]
+            .filter(Boolean).join(", ");
+          const customer = get("customer");
+          const dedupeKey = `${name.toLowerCase()}|${address.toLowerCase()}`;
+          if (existingKeys.has(dedupeKey) || seen.has(dedupeKey)) { skippedDupe++; return; }
+          seen.add(dedupeKey);
+          const notesRaw = get("notes");
+          const scheduleRows = scheduleBySite.get(`${name.toLowerCase()}|${customer.toLowerCase()}`) || [];
+          const siteDefaultMinutes = get("expectedMinutes");
+          candidates.push({
+            name, address,
+            customer,
+            notes: notesRaw.toUpperCase() === "NULL" ? "" : notesRaw,
+            region: "",
+            schedule: buildScheduleFromScheduleRows(
+              scheduleRows.map((r) => ({ ...r, expectedMinutes: r.expectedMinutes || siteDefaultMinutes }))
+            ),
+          });
+        });
+      } else {
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+        if (!rows.length) { setError("That file has no rows to import."); setBusy(false); return; }
+        totalRows = rows.length;
+
+        const headers = Object.keys(rows[0]);
+        const fieldToHeader = {};
+        PERMANENT_PATROL_SITE_IMPORT_FIELDS.forEach(({ key, match }) => {
+          const h = headers.find((h) => match(normalizeHeader(h)));
+          if (h) fieldToHeader[key] = h;
+        });
+
+        rows.forEach((row) => {
+          const get = (key) => (fieldToHeader[key] ? String(row[fieldToHeader[key]] ?? "").trim() : "");
+          const name = get("name");
+          const address = get("address");
+          if (!name || !address) { skippedMissing++; return; }
+          const dedupeKey = `${name.toLowerCase()}|${address.toLowerCase()}`;
+          if (existingKeys.has(dedupeKey) || seen.has(dedupeKey)) { skippedDupe++; return; }
+          seen.add(dedupeKey);
+          candidates.push({
+            name, address,
+            customer: get("customer"),
+            notes: get("notes"),
+            region: get("region"),
+            schedule: buildScheduleFromRow(get),
+          });
+        });
+      }
 
       let maps = null;
       try { maps = await loadGoogleMaps(); } catch (e) { /* region suggestion just won't run — geocoding still does */ }
@@ -9796,7 +9986,7 @@ function PermanentPatrolSitesImport({ zoneAreas, permanentPatrolSites, persistPe
       }
 
       if (imported.length) await persistPermanentPatrolSites("addMany", { records: imported });
-      setResult({ imported: imported.length, skippedMissing, skippedDupe, geocodeFailed, total: rows.length });
+      setResult({ imported: imported.length, skippedMissing, skippedDupe, skippedInactive, geocodeFailed, total: totalRows });
     } catch (err) {
       setError("Couldn't read that file — make sure it's a valid .xlsx, .xls, or .csv export.");
     }
@@ -9811,6 +10001,7 @@ function PermanentPatrolSitesImport({ zoneAreas, permanentPatrolSites, persistPe
           <div style={{ fontSize: 12.5, fontWeight: 700 }}>Import permanent patrol sites from Excel</div>
           <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
             Columns recognized: Customer, Site name, Address, Notes, Region (optional — otherwise suggested from the address), Days (e.g. "Mon,Wed,Fri" or "Mon-Fri" or "Daily"), Patrols per day, Time from/to. Site name and Address are required per row — each row's address is geocoded for its map pin, so a large file can take a little while.
+            <br />Also accepts a workbook with a separate "...Sites" and "...Schedule" sheet (site name, customer, address/city/state/postcode, visit type, days, start/end time, number of visits, expected time on site) — several schedule rows per site are combined into one weekly schedule, and an inactive row or site (a Status column) is skipped.
           </div>
         </div>
         <button onClick={() => fileRef.current?.click()} disabled={busy} style={secondaryBtn}>
@@ -9825,6 +10016,7 @@ function PermanentPatrolSitesImport({ zoneAreas, permanentPatrolSites, persistPe
           Imported {result.imported} of {result.total} row(s).
           {result.skippedDupe > 0 && ` ${result.skippedDupe} skipped as duplicates.`}
           {result.skippedMissing > 0 && ` ${result.skippedMissing} skipped (missing site name or address).`}
+          {result.skippedInactive > 0 && ` ${result.skippedInactive} skipped (marked inactive).`}
           {result.geocodeFailed > 0 && ` ${result.geocodeFailed} site(s) couldn't be geocoded automatically — set their location manually.`}
         </div>
       )}
