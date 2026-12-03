@@ -19,7 +19,7 @@ import {
   resetPassword as apiResetPassword, changeOwnPassword as apiChangeOwnPassword,
   deleteAccount as apiDeleteAccount, bulkUpdateAccounts as apiBulkUpdateAccounts,
 } from "./accountsApi.js";
-import { getPushStatus, enableJobAlerts, disableJobAlerts, resyncJobAlertsIfEnabled, notifyJobDispatch, notifyStandDown } from "./push.js";
+import { getPushStatus, enableJobAlerts, disableJobAlerts, resyncJobAlertsIfEnabled, notifyJobDispatch, notifyStandDown, sendTestPush } from "./push.js";
 import { reverseGeocode, fetchStaticMap, forwardGeocode } from "./geocode.js";
 import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPhotoUrl } from "./jobPhotos.js";
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
@@ -5608,6 +5608,7 @@ function JobAlertsBanner({
   const [status, setStatus] = useState({ supported: true, permission: "default", subscribed: false });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [testBusy, setTestBusy] = useState(false);
   const showToast = useToast();
 
   useEffect(() => { getPushStatus().then(setStatus); }, []);
@@ -5625,7 +5626,30 @@ function JobAlertsBanner({
     setBusy(false);
   }
 
-  if (!status.supported || status.subscribed) return null;
+  async function sendTest() {
+    setTestBusy(true);
+    const result = await sendTestPush();
+    showToast(result.ok ? "Test alert sent — check this device." : (result.error || "Couldn't send a test alert."), result.ok ? undefined : "error");
+    setTestBusy(false);
+  }
+
+  if (!status.supported) return null;
+
+  // Once alerts are on, stay around in a compact form rather than
+  // disappearing — "Turn on" is a one-time action, but "did this actually
+  // arrive" is something worth being able to re-check any time, not just
+  // in the moment right after turning it on.
+  if (status.subscribed) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px", borderRadius: 8, background: "var(--panel)", border: "1px solid var(--border)", marginBottom: 16, flexWrap: "wrap" }}>
+        <Bell size={14} color="var(--ok)" style={{ flexShrink: 0 }} />
+        <div style={{ flex: 1, minWidth: 160, fontSize: 12, color: "var(--text-dim)" }}>Job alerts are on for this device.</div>
+        <button onClick={sendTest} disabled={testBusy} style={{ ...secondaryBtn, flexShrink: 0, padding: "6px 12px", fontSize: 11.5, opacity: testBusy ? 0.6 : 1 }}>
+          {testBusy ? "Sending…" : "Send test alert"}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, background: "var(--panel)", border: "1px solid var(--border)", marginBottom: 16, flexWrap: "wrap" }}>
