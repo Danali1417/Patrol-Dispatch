@@ -131,6 +131,20 @@ export async function disableJobAlerts() {
   } catch (e) { /* best-effort */ }
 }
 
+// Sends the signed-in user a test push on whatever device(s) they already
+// have alerts turned on for — lets them confirm delivery actually works
+// without waiting for a real job dispatch.
+export async function sendTestPush() {
+  try {
+    const res = await apiFetch("/api/push-test", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data.error || `Failed (${res.status})` };
+    return data;
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+}
+
 // Best-effort — a failed push should never block dispatching a job.
 // Returns a result so the caller can tell Control Room what happened
 // (no subscribed device, delivery failed, or delivered) rather than
