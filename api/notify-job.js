@@ -68,6 +68,34 @@ export default async function handler(req, res) {
     }
   }
 
+  if (body.mode === "cancelled") {
+    const { jobId, loginName, role, cancelReason } = body;
+    if (!jobId || !loginName) return res.status(400).json({ error: "jobId and loginName are required." });
+    try {
+      const raw = await kvGet(JOBS_KEY);
+      const jobs = raw ? JSON.parse(raw) : [];
+      const job = jobs.find((j) => j.id === jobId);
+      if (!job) return res.status(404).json({ error: "Job not found." });
+
+      // No ackToken/action button here — the job is already cancelled, so
+      // there's nothing left for the patrolman to acknowledge or act on,
+      // just a heads-up. Read-only against ops:jobs — unlike the other
+      // modes above, this never writes to it.
+      const result = await sendPushToPatrolman(loginName, role || "patrolman", {
+        title: `Job cancelled — ${job.jobNumber}`,
+        body: `${job.siteName} has been cancelled${cancelReason ? ` — ${cancelReason}` : ""}. No further action needed.`,
+        jobId: null,
+        ackToken: null,
+        url: "/",
+        kind: "cancelled",
+      });
+      return res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      console.error("notify-job (cancelled) failed:", err);
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  }
+
   const { jobId, loginName, role, title, body: pushBody } = body;
   if (!jobId || !loginName || !role) {
     return res.status(400).json({ error: "jobId, loginName, and role are required." });

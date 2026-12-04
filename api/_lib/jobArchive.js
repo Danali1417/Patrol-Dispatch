@@ -471,3 +471,46 @@ export async function promoteScheduledJobs(now = new Date()) {
 
   return { promoted: due.length, jobNumbers: due.map((j) => j.jobNumber || j.id), pushResults };
 }
+
+// Nudges a patrolman once if they haven't acknowledged a dispatched job
+// within 5 minutes — same cron cadence as promoteScheduledJobs above (see
+// vercel.json), checked on every tick. unackReminderSentAt marks a job as
+// already reminded so this only ever fires once per job, not again on
+// every later tick while it stays unacknowledged.
+export async function remindUnacknowledgedJobs(now = new Date()) {
+  const raw = await kvGet(JOBS_KEY);
+  if (!raw) return { reminded: 0 };
+  let jobs;
+  try { jobs = JSON.parse(raw); } catch (e) { return { reminded: 0 }; }
+  if (!Array.isArray(jobs)) return { reminded: 0 };
+
+  const cutoff = new Date(now.getTime() - 5 * 60000).toISOString();
+  const due = jobs.filter((j) =>
+    j.status === "dispatched" && !j.acknowledgedAt && !j.unackReminderSentAt &&
+    j.assigneeId && j.dispatchTime && j.dispatchTime <= cutoff
+  );
+  if (!due.length) return { reminded: 0 };
+
+  const nowIso = now.toISOString();
+  for (const j of due) j.unackReminderSentAt = nowIso;
+  await kvSet(JOBS_KEY, JSON.stringify(jobs));
+
+  const pushResults = {};
+  await mapWithConcurrency(due, 5, async (j) => {
+    try {
+      const result = await sendPushToPatrolman(j.assigneeId, j.assigneeRole || "patrolman", {
+        title: `Still waiting — ${j.jobNumber}`,
+        body: `${j.siteName} hasn't been acknowledged yet. Tap Acknowledge to confirm receipt.`,
+        jobId: j.id,
+        ackToken: j.ackToken,
+        url: "/",
+      });
+      pushResults[j.jobNumber || j.id] = result;
+    } catch (err) {
+      console.error(`unacknowledged-reminder push failed for ${j.jobNumber || j.id}:`, err);
+      pushResults[j.jobNumber || j.id] = { error: String(err?.message || err) };
+    }
+  });
+
+  return { reminded: due.length, jobNumbers: due.map((j) => j.jobNumber || j.id), pushResults };
+}

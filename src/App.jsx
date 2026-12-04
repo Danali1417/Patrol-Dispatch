@@ -19,7 +19,7 @@ import {
   resetPassword as apiResetPassword, changeOwnPassword as apiChangeOwnPassword,
   deleteAccount as apiDeleteAccount, bulkUpdateAccounts as apiBulkUpdateAccounts,
 } from "./accountsApi.js";
-import { getPushStatus, enableJobAlerts, disableJobAlerts, resyncJobAlertsIfEnabled, notifyJobDispatch, notifyStandDown, sendTestPush } from "./push.js";
+import { getPushStatus, enableJobAlerts, disableJobAlerts, resyncJobAlertsIfEnabled, notifyJobDispatch, notifyStandDown, sendTestPush, notifyJobCancelled } from "./push.js";
 import { reverseGeocode, fetchStaticMap, forwardGeocode } from "./geocode.js";
 import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPhotoUrl } from "./jobPhotos.js";
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
@@ -3738,6 +3738,22 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
     }
     setShowCancelForm(false);
     showToast("Job cancelled.");
+    // Best-effort, after the status write has already landed (same
+    // persist-then-notify ordering as dispatchNow/reassign above) — a
+    // failed push here never un-cancels the job, it just means the
+    // patrolman finds out from their own screen instead of a notification.
+    if (job.assigneeId) {
+      const notifyResult = await notifyJobCancelled({
+        jobId: job.id, loginName: job.assigneeId, role: job.assigneeRole || "patrolman", cancelReason: cancelReason.trim(),
+      });
+      if (!notifyResult.ok) {
+        showToast(`Cancelled, but couldn't notify the patrolman: ${notifyResult.error || "unknown error"}`, "error");
+      } else if (notifyResult.total === 0) {
+        showToast("Cancelled, but that patrolman hasn't turned on job alerts.", "error");
+      } else if (notifyResult.sent === 0) {
+        showToast("Cancelled, but the push alert failed to deliver.", "error");
+      }
+    }
   }
 
   function takeJob() {
