@@ -145,6 +145,23 @@ export async function sendTestPush() {
   }
 }
 
+// Tells an already-dispatched job's patrolman it's been cancelled — same
+// best-effort/never-throw contract as notifyJobDispatch/notifyStandDown.
+export async function notifyJobCancelled({ jobId, loginName, role, cancelReason }) {
+  try {
+    const res = await apiFetch("/api/notify-job", {
+      method: "POST",
+      body: JSON.stringify({ mode: "cancelled", jobId, loginName, role, cancelReason }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, sent: 0, total: 0, error: data.error || `Failed (${res.status})` };
+    return { ok: true, sent: data.sent ?? 0, total: data.total ?? 0 };
+  } catch (e) {
+    console.error("notifyJobCancelled failed:", e);
+    return { ok: false, sent: 0, total: 0, error: e.message || String(e) };
+  }
+}
+
 // Best-effort — a failed push should never block dispatching a job.
 // Returns a result so the caller can tell Control Room what happened
 // (no subscribed device, delivery failed, or delivered) rather than
