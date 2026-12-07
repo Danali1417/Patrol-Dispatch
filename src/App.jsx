@@ -7675,8 +7675,14 @@ function incidentQuestionTypeMeta(value) {
 // all. "options" is only shown/used when type is "Multiple choice".
 // "Heading / instructions" isn't really a question (no answer, never
 // required) — it's a plain section break in a longer form.
+// followUpYes/followUpNo only apply to "Yes / No" — a question that must
+// be answered the moment that branch is picked (see IncidentFormPreview),
+// e.g. "Were all doors locked?" No -> "Which door(s) were left unlocked?"
 function makeBlankIncidentQuestion() {
-  return { text: "", type: INCIDENT_QUESTION_TYPES[0].value, options: ["", ""], instructions: "", required: false };
+  return {
+    text: "", type: INCIDENT_QUESTION_TYPES[0].value, options: ["", ""], instructions: "", required: false,
+    followUpYes: { enabled: false, prompt: "" }, followUpNo: { enabled: false, prompt: "" },
+  };
 }
 
 // Two sub-tabs, matching Guard Platform's own Incident page (minus Shift
@@ -7973,7 +7979,10 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
     // Templates saved before options/instructions/required existed won't
     // have those fields — backfill so editing them doesn't break.
     const questions = t.questions?.length
-      ? t.questions.map((q) => ({ ...q, options: q.options?.length ? q.options : ["", ""], instructions: q.instructions || "", required: !!q.required }))
+      ? t.questions.map((q) => ({
+          ...q, options: q.options?.length ? q.options : ["", ""], instructions: q.instructions || "", required: !!q.required,
+          followUpYes: q.followUpYes || { enabled: false, prompt: "" }, followUpNo: q.followUpNo || { enabled: false, prompt: "" },
+        }))
       : [makeBlankIncidentQuestion()];
     setForm({ name: t.name || "", description: t.description || "", questions, siteIds: t.siteIds || [] });
     setFormTab("questions");
@@ -7996,6 +8005,14 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
         const options = q.options.map((o) => o.trim()).filter(Boolean);
         if (options.length < 2) { setError(`"${text}" needs at least 2 answer options.`); return; }
         questions.push({ ...base, options });
+      } else if (q.type === "Yes / No") {
+        if (q.followUpYes.enabled && !q.followUpYes.prompt.trim()) { setError(`"${text}" — the follow-up question for "Yes" needs its own text.`); return; }
+        if (q.followUpNo.enabled && !q.followUpNo.prompt.trim()) { setError(`"${text}" — the follow-up question for "No" needs its own text.`); return; }
+        questions.push({
+          ...base,
+          followUpYes: { enabled: q.followUpYes.enabled, prompt: q.followUpYes.prompt.trim() },
+          followUpNo: { enabled: q.followUpNo.enabled, prompt: q.followUpNo.prompt.trim() },
+        });
       } else {
         questions.push(base);
       }
@@ -8161,6 +8178,30 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
                               <button style={{ ...secondaryBtn, alignSelf: "flex-start", padding: "5px 10px", fontSize: 11.5 }} onClick={() => addQuestionOption(i)}>+ Add option</button>
                             </div>
                           )}
+                          {q.type === "Yes / No" && (
+                            <div style={{ marginBottom: 8, paddingLeft: 4, display: "flex", flexDirection: "column", gap: 8 }}>
+                              <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Follow-up questions (optional) — shown and required the moment that answer is picked</div>
+                              {[["followUpYes", "Yes"], ["followUpNo", "No"]].map(([key, label]) => (
+                                <div key={key} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                  <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={q[key].enabled}
+                                      onChange={(e) => setQuestion(i, { [key]: { ...q[key], enabled: e.target.checked } })}
+                                    /> If answered "{label}", ask a follow-up question
+                                  </label>
+                                  {q[key].enabled && (
+                                    <input
+                                      value={q[key].prompt}
+                                      onChange={(e) => setQuestion(i, { [key]: { ...q[key], prompt: e.target.value } })}
+                                      placeholder={label === "Yes" ? "e.g. Which doors were left unlocked?" : "e.g. Why wasn't this required?"}
+                                      style={{ ...selectStyle, marginLeft: 22, width: "calc(100% - 22px)" }}
+                                    />
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                           {q.type !== "Heading / instructions" && (
                             <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
                               <input type="checkbox" checked={q.required} onChange={(e) => setQuestion(i, { required: e.target.checked })} /> Must be answered
@@ -8242,11 +8283,23 @@ function IncidentFormPreview({ name, description, questions }) {
               {q.type === "Date" && <input type="date" value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 170 }} />}
               {q.type === "Time" && <Time24Input value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 120 }} />}
               {q.type === "Yes / No" && (
-                <div style={{ display: "inline-flex", border: "1px solid var(--border)", borderRadius: 7, overflow: "hidden" }}>
-                  {["Yes", "No"].map((opt) => (
-                    <button key={opt} onClick={() => setAnswer(i, opt)} style={{ padding: "6px 14px", fontSize: 12, fontWeight: 600, border: "none", cursor: "pointer", background: answers[i] === opt ? "var(--navy)" : "var(--panel)", color: answers[i] === opt ? "#fff" : "var(--text)" }}>{opt}</button>
-                  ))}
-                </div>
+                <>
+                  <div style={{ display: "inline-flex", border: "1px solid var(--border)", borderRadius: 7, overflow: "hidden" }}>
+                    {["Yes", "No"].map((opt) => (
+                      <button key={opt} onClick={() => setAnswer(i, opt)} style={{ padding: "6px 14px", fontSize: 12, fontWeight: 600, border: "none", cursor: "pointer", background: answers[i] === opt ? "var(--navy)" : "var(--panel)", color: answers[i] === opt ? "#fff" : "var(--text)" }}>{opt}</button>
+                    ))}
+                  </div>
+                  {(() => {
+                    const followUp = answers[i] === "Yes" ? q.followUpYes : answers[i] === "No" ? q.followUpNo : null;
+                    if (!followUp?.enabled) return null;
+                    return (
+                      <div style={{ marginTop: 8 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{followUp.prompt}<span style={{ color: "var(--breach)" }}> *</span></div>
+                        <input value={answers[`${i}-followup`] || ""} onChange={(e) => setAnswer(`${i}-followup`, e.target.value)} style={{ ...selectStyle, background: "var(--panel)" }} />
+                      </div>
+                    );
+                  })()}
+                </>
               )}
               {q.type === "Multiple choice" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
