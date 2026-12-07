@@ -137,7 +137,7 @@ export default async function handler(req, res) {
       const session = await requireRole(req, res, ["manager", "operator"]);
       if (!session) return;
       const { creates = [], updates = [] } = req.body || {};
-      const allowed = ["run", "contactNumber", "active", "displayName", "shift", "securityLicenceNumber"];
+      const allowed = ["run", "contactNumber", "active", "displayName", "shift", "securityLicenceNumber", "payRate", "bankName", "bankAccountName", "bsb", "bankAccountNumber"];
       try {
         const accounts = await loadAccounts();
         for (const u of updates) {
@@ -168,14 +168,14 @@ export default async function handler(req, res) {
       }
     }
 
-    // Default: profile field update (run, contactNumber, active, displayName, shift, securityLicenceNumber)
+    // Default: profile field update (run, contactNumber, active, displayName, shift, securityLicenceNumber, pay rate & bank details)
     const session = await requireRole(req, res, ["manager"]);
     if (!session) return;
     const { loginName, role, patch } = req.body || {};
     if (!loginName || !role || !patch || typeof patch !== "object") {
       return res.status(400).json({ error: "loginName, role, and patch are required." });
     }
-    const allowed = ["run", "contactNumber", "active", "displayName", "shift", "securityLicenceNumber"];
+    const allowed = ["run", "contactNumber", "active", "displayName", "shift", "securityLicenceNumber", "payRate", "bankName", "bankAccountName", "bsb", "bankAccountNumber"];
     const safePatch = {};
     for (const k of allowed) if (k in patch) safePatch[k] = patch[k];
     try {

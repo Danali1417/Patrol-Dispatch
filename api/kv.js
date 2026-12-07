@@ -22,6 +22,8 @@ const ZONE_AREAS_KEY = "ops:zoneAreas";
 const PERMANENT_PATROL_SITES_KEY = "ops:permanentPatrolSites";
 const INCIDENT_TEMPLATES_KEY = "ops:incidentTemplates";
 const PUBLISHED_WEEKS_KEY = "ops:publishedWeeks";
+const PAY_ADJUSTMENTS_KEY = "ops:payAdjustments";
+const PAY_PERIOD_STATUS_KEY = "ops:payPeriodStatus";
 
 // Patrol Ops (Regions, Patrol Sites, Run Sheets) is a private pilot for
 // one manager login right now, not every manager — mirrors the client's
@@ -148,6 +150,46 @@ function applyPublishedWeeksOp(current, op, payload) {
   }
 }
 
+// Ad-hoc additions/deductions to a patrolman's pay for a period (a bonus,
+// a correction) — independent of whatever hours were actually worked.
+function applyPayAdjustmentsOp(current, op, payload) {
+  switch (op) {
+    case "add": {
+      const adjustment = payload?.adjustment;
+      if (!adjustment || !adjustment.id) throw new Error("adjustment is required");
+      return [...current, adjustment];
+    }
+    case "update": {
+      const { id, adjustment } = payload || {};
+      if (!id || !adjustment) throw new Error("id and adjustment are required");
+      return current.map((a) => (a.id === id ? { ...adjustment, id } : a));
+    }
+    case "remove": {
+      if (!payload?.id) throw new Error("id is required");
+      return current.filter((a) => a.id !== payload.id);
+    }
+    default:
+      throw new Error(`Unknown pay adjustments op: ${op}`);
+  }
+}
+
+// Just a paid/not-paid checkbox per patrolman per pay period — the amount
+// itself is always recomputed live from attendance + adjustments, never
+// stored here. Upserted by the (patrolmanLoginName, periodStart) pair.
+function applyPayPeriodStatusOp(current, op, payload) {
+  switch (op) {
+    case "set": {
+      const { patrolmanLoginName, periodStart, periodEnd, paid, paidDate } = payload || {};
+      if (!patrolmanLoginName || !periodStart) throw new Error("patrolmanLoginName and periodStart are required");
+      const idx = current.findIndex((s) => s.patrolmanLoginName === patrolmanLoginName && s.periodStart === periodStart);
+      const row = { patrolmanLoginName, periodStart, periodEnd, paid: !!paid, paidDate: paid ? (paidDate || new Date().toISOString()) : null };
+      return idx === -1 ? [...current, row] : current.map((s, i) => (i === idx ? row : s));
+    }
+    default:
+      throw new Error(`Unknown pay period status op: ${op}`);
+  }
+}
+
 // Every Dan-only pilot key shares the same GET/POST handling (see the
 // dedicated block below) — this is what tells that block which reducer
 // to apply for a given key, so adding another pilot key later is just
@@ -158,6 +200,8 @@ const DAN_ONLY_PILOT_KEYS = {
   [PERMANENT_PATROL_SITES_KEY]: applyPermanentPatrolSitesOp,
   [INCIDENT_TEMPLATES_KEY]: applyIncidentTemplatesOp,
   [PUBLISHED_WEEKS_KEY]: applyPublishedWeeksOp,
+  [PAY_ADJUSTMENTS_KEY]: applyPayAdjustmentsOp,
+  [PAY_PERIOD_STATUS_KEY]: applyPayPeriodStatusOp,
 };
 
 const PUBLIC_READ_KEYS = new Set(["ops:logo", "ops:companyName"]);

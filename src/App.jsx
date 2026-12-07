@@ -5,7 +5,7 @@ import {
   ShieldAlert, ArrowLeft, Building2, Settings, Lock, Eye, EyeOff,
   Users, UserPlus, Power, Trash2, RotateCcw, Upload, Phone, CalendarDays, Ban,
   FileText, Download, Archive, Pencil, MessageSquare, Navigation, RefreshCw, Image as ImageIcon, CreditCard, LayoutDashboard, Truck,
-  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown
+  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown, Landmark
 } from "lucide-react";
 import {
   STATUS_META, fmtTime, fmtDateTime, isoDateOnly, isoTimeOnly,
@@ -25,6 +25,7 @@ import { reverseGeocode, fetchStaticMap, forwardGeocode } from "./geocode.js";
 import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPhotoUrl } from "./jobPhotos.js";
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
 import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from "./incidentReports.js";
+import { fetchTimesheetSummary } from "./timesheets.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -92,6 +93,8 @@ const INCIDENT_TEMPLATES_KEY = "ops:incidentTemplates";
 // draft/publish workflow would mean changing that patrolman-side lookup,
 // which was explicitly ruled out for now.
 const PUBLISHED_WEEKS_KEY = "ops:publishedWeeks";
+const PAY_ADJUSTMENTS_KEY = "ops:payAdjustments";
+const PAY_PERIOD_STATUS_KEY = "ops:payPeriodStatus";
 const ROSTER_KEY = "ops:roster";
 const LOGO_KEY = "ops:logo";
 const COMPANY_NAME_KEY = "ops:companyName";
@@ -240,6 +243,24 @@ function applyPublishedWeeksOpLocal(current, op, payload) {
     case "remove": return current.filter((w) => w.weekStart !== payload.weekStart);
     default: return current;
   }
+}
+
+// Mirrors applyPayAdjustmentsOp in api/kv.js — see that file for the
+// authoritative version; this is just so the UI updates instantly
+// without waiting on the round trip.
+function applyPayAdjustmentsOpLocal(current, op, payload) {
+  switch (op) {
+    case "add": return [...current, payload.adjustment];
+    case "update": return current.map((a) => (a.id === payload.id ? { ...payload.adjustment, id: payload.id } : a));
+    case "remove": return current.filter((a) => a.id !== payload.id);
+    default: return current;
+  }
+}
+function applyPayPeriodStatusOpLocal(current, op, payload) {
+  if (op !== "set") return current;
+  const idx = current.findIndex((s) => s.patrolmanLoginName === payload.patrolmanLoginName && s.periodStart === payload.periodStart);
+  const row = { patrolmanLoginName: payload.patrolmanLoginName, periodStart: payload.periodStart, periodEnd: payload.periodEnd, paid: !!payload.paid, paidDate: payload.paid ? (payload.paidDate || new Date().toISOString()) : null };
+  return idx === -1 ? [...current, row] : current.map((s, i) => (i === idx ? row : s));
 }
 
 // Patrol Sites & Run Sheets is a private pilot right now — one manager
@@ -789,6 +810,8 @@ export default function SentrylinePrototype() {
   const [permanentPatrolSites, setPermanentPatrolSites] = useState([]);
   const [incidentTemplates, setIncidentTemplates] = useState([]);
   const [publishedWeeks, setPublishedWeeks] = useState([]);
+  const [payAdjustments, setPayAdjustments] = useState([]);
+  const [payPeriodStatus, setPayPeriodStatus] = useState([]);
   const [roster, setRoster] = useState([]);
   const [outcomePhrases, setOutcomePhrases] = useState([]);
   const [monitoringCompanies, setMonitoringCompanies] = useState([]);
@@ -1078,6 +1101,22 @@ export default function SentrylinePrototype() {
         if (!isMissingKeyError(e)) console.error("Failed to load published weeks.", e);
       }
     })();
+    (async () => {
+      try {
+        const res = await window.storage.get(PAY_ADJUSTMENTS_KEY);
+        setPayAdjustments(res?.value ? JSON.parse(res.value) : []);
+      } catch (e) {
+        if (!isMissingKeyError(e)) console.error("Failed to load pay adjustments.", e);
+      }
+    })();
+    (async () => {
+      try {
+        const res = await window.storage.get(PAY_PERIOD_STATUS_KEY);
+        setPayPeriodStatus(res?.value ? JSON.parse(res.value) : []);
+      } catch (e) {
+        if (!isMissingKeyError(e)) console.error("Failed to load pay period status.", e);
+      }
+    })();
   }, [session]);
 
   // Load or seed public holidays (used by slaWindowMinutes' weekend/
@@ -1356,6 +1395,30 @@ export default function SentrylinePrototype() {
     }
   }, []);
 
+  const persistPayAdjustments = useCallback(async (op, payload) => {
+    setPayAdjustments((prev) => applyPayAdjustmentsOpLocal(prev, op, payload));
+    try {
+      const res = await window.storage.applyOp(PAY_ADJUSTMENTS_KEY, op, payload);
+      setPayAdjustments(JSON.parse(res.value));
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    }
+  }, []);
+
+  const persistPayPeriodStatus = useCallback(async (op, payload) => {
+    setPayPeriodStatus((prev) => applyPayPeriodStatusOpLocal(prev, op, payload));
+    try {
+      const res = await window.storage.applyOp(PAY_PERIOD_STATUS_KEY, op, payload);
+      setPayPeriodStatus(JSON.parse(res.value));
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    }
+  }, []);
+
   // Same op-based, read-fresh-then-write pattern as persistSites below —
   // this used to be a blind full-array overwrite, the same class of bug
   // fixed there. A patrolman's roster entry for today going missing (only
@@ -1587,7 +1650,7 @@ export default function SentrylinePrototype() {
           {!accountsLoaded || !sitesLoaded ? (
             <div style={{ padding: 40, color: "var(--text-dim)" }}>Loading dispatch board…</div>
           ) : session.role === "manager" ? (
-            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
+            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments} payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
           ) : session.role === "operator" ? (
             <OperatorView session={session} jobs={jobs} accounts={accounts} sites={sites} persistSites={persistSites} zones={zones} roster={roster} persistRoster={persistRoster} persist={persistJobs} now={now} companyName={companyName} logoUrl={logoUrl} monitoringCompanies={monitoringCompanies} bureaus={bureaus} />
           ) : session.role === "provider" ? (
@@ -6802,7 +6865,7 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
    MANAGER VIEW — create & manage logins
 ---------------------------------------------------------------- */
 
-function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
+function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
   const showConfirm = useConfirm();
   const showToast = useToast();
 
@@ -6831,6 +6894,8 @@ function ManagerView({ session, accounts, setAccounts, zones, persistZones, site
       zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites}
       incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates}
       publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks}
+      payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments}
+      payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus}
       roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases}
       monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus}
       responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates}
@@ -6858,6 +6923,7 @@ const CONTROL_ROOM_NAV = [
   { id: "sites", label: "Permanent Patrol Sites", icon: MapPin },
   { id: "reports", label: "Reports", icon: BarChart3 },
   { id: "incident", label: "Incident", icon: AlertTriangle },
+  { id: "paysheets", label: "Pay Sheets", icon: CreditCard },
   { id: "staff", label: "Staff", icon: Users },
 ];
 
@@ -6907,7 +6973,7 @@ function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZon
 // so nothing Dan could do before is unreachable now, it's just not the
 // default view any more.
 function ControlRoomShell(props) {
-  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
+  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
   const [tab, setTab] = useState("dashboard");
   const patrolmen = accounts.filter((a) => a.role === "patrolman");
   const providers = accounts.filter((a) => a.role === "provider");
@@ -7001,6 +7067,13 @@ function ControlRoomShell(props) {
               permanentPatrolSites={permanentPatrolSites}
             />
           )}
+          {tab === "paysheets" && (
+            <ControlRoomPaySheets
+              accounts={accounts} setAccounts={setAccounts}
+              payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments}
+              payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus}
+            />
+          )}
           {tab === "staff" && (
             <ControlRoomStaff accounts={accounts} setAccounts={setAccounts} zones={zones} session={session} logoUrl={logoUrl} persistLogo={props.persistLogo} companyName={companyName} persistCompanyName={props.persistCompanyName} />
           )}
@@ -7009,6 +7082,255 @@ function ControlRoomShell(props) {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// Fortnightly pay periods anchored to an arbitrary fixed Monday — not
+// configurable, since nothing asked for a specific alignment; Prev/Next
+// navigation is all that's needed to reach any period.
+const PAY_FORTNIGHT_EPOCH = new Date(2024, 0, 1).getTime(); // 2024-01-01, a Monday
+const MS_PER_DAY = 86400000;
+function fortnightBounds(offset) {
+  const daysSinceEpoch = Math.floor((Date.now() - PAY_FORTNIGHT_EPOCH) / MS_PER_DAY);
+  const periodIndex = Math.floor(daysSinceEpoch / 14) + offset;
+  const start = new Date(PAY_FORTNIGHT_EPOCH + periodIndex * 14 * MS_PER_DAY);
+  const end = new Date(start.getTime() + 13 * MS_PER_DAY);
+  return { start, end };
+}
+function isoDateOnlyLocal(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function fmtDateOnly(d) {
+  return d.toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" });
+}
+function makePayAdjustmentId() {
+  return `padj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// Pay side only — hours come straight from real attendance (see
+// api/timesheets.js), never a separate hand-entered/imported timesheet.
+// Client billing/invoicing is explicitly out of scope for this round.
+function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus }) {
+  const [offset, setOffset] = useState(0);
+  const [summary, setSummary] = useState(null);
+  const [error, setError] = useState("");
+  const [expandedLoginName, setExpandedLoginName] = useState(null);
+  const showToast = useToast();
+
+  const { start, end } = fortnightBounds(offset);
+  const periodStart = isoDateOnlyLocal(start);
+  const periodEnd = isoDateOnlyLocal(end);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSummary(null);
+    setError("");
+    fetchTimesheetSummary(periodStart, periodEnd)
+      .then((data) => { if (!cancelled) setSummary(data); })
+      .catch((e) => { if (!cancelled) setError(e.message || "Couldn't load pay sheet data."); });
+    return () => { cancelled = true; };
+  }, [periodStart, periodEnd]);
+
+  const patrolmen = accounts.filter((a) => a.role === "patrolman");
+  const byLogin = {};
+  (summary || []).forEach((p) => { byLogin[p.loginName] = p; });
+  const periodAdjustments = payAdjustments.filter((a) => a.date >= periodStart && a.date <= periodEnd);
+
+  const rows = patrolmen.map((p) => {
+    const hoursData = byLogin[p.loginName];
+    const hours = hoursData?.hours || 0;
+    const rate = p.payRate != null && p.payRate !== "" ? Number(p.payRate) : null;
+    const payAmount = rate != null ? Math.round(hours * rate * 100) / 100 : null;
+    const adjustmentsForP = periodAdjustments.filter((a) => a.patrolmanLoginName === p.loginName);
+    const netAdjustments = adjustmentsForP.reduce((sum, a) => sum + (a.type === "addition" ? a.amount : -a.amount), 0);
+    const finalPay = payAmount != null ? Math.round((payAmount + netAdjustments) * 100) / 100 : null;
+    const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
+    const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
+    return { account: p, hours, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+  });
+
+  async function togglePaid(row) {
+    const ok = await persistPayPeriodStatus("set", { patrolmanLoginName: row.account.loginName, periodStart, periodEnd, paid: !row.paid });
+    if (!ok) showToast("Couldn't update — try again.", "error");
+  }
+
+  function exportCsv() {
+    const header = ["Patrolman", "Bank Name", "Account Name", "BSB", "Account Number", "Hours", "Pay Rate", "Pay Amount", "Adjustments", "Final Pay", "Paid"];
+    const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
+    const lines = [header.map(esc).join(",")];
+    rows.forEach((r) => {
+      lines.push([
+        r.account.displayName || r.account.loginName, r.account.bankName || "", r.account.bankAccountName || "", r.account.bsb || "", r.account.bankAccountNumber || "",
+        r.hours.toFixed(2), r.rate != null ? r.rate.toFixed(2) : "", r.payAmount != null ? r.payAmount.toFixed(2) : "",
+        r.netAdjustments.toFixed(2), r.finalPay != null ? r.finalPay.toFixed(2) : "", r.paid ? "Yes" : "No",
+      ].map(esc).join(","));
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `pay-sheet-${periodStart}-to-${periodEnd}.csv`; a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
+        <SectionTitle icon={CreditCard} title="Pay Sheets" small />
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <button onClick={() => setOffset((o) => o - 1)} style={secondaryBtn}>← Prev</button>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>{fmtDateOnly(start)} – {fmtDateOnly(end)}</div>
+          <button onClick={() => setOffset((o) => o + 1)} style={secondaryBtn}>Next →</button>
+          {offset !== 0 && <button onClick={() => setOffset(0)} style={secondaryBtn}>Current period</button>}
+          <button onClick={exportCsv} style={primaryBtn}><Download size={14} /> Export CSV</button>
+        </div>
+      </div>
+
+      <div style={{ padding: "10px 14px", borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)", fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
+        Hours are calculated automatically from each patrolman's real onsite/offsite times on dispatched jobs within this period — nothing to type in. Set a patrolman's pay rate and bank details from Staff, the bank icon next to their login.
+      </div>
+
+      {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+      {summary === null && !error ? (
+        <Empty text="Loading…" />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 24 }}>
+          {rows.map((r) => {
+            const expanded = expandedLoginName === r.account.loginName;
+            return (
+              <div key={r.account.loginName} style={{ padding: "12px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{r.account.displayName || r.account.loginName}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
+                      {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"} · {r.hours.toFixed(2)} hrs
+                      {!r.hasBankDetails && <span style={{ color: "var(--warn)" }}> · No bank details</span>}
+                      {r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12.5, width: 85, textAlign: "right" }}>{r.payAmount != null ? `$${r.payAmount.toFixed(2)}` : "—"}</div>
+                  <div style={{ fontSize: 11.5, color: r.netAdjustments === 0 ? "var(--text-dim)" : (r.netAdjustments > 0 ? "var(--ok)" : "var(--breach)"), width: 75, textAlign: "right" }}>
+                    {r.netAdjustments !== 0 ? `${r.netAdjustments > 0 ? "+" : ""}$${r.netAdjustments.toFixed(2)}` : ""}
+                  </div>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, width: 95, textAlign: "right" }}>{r.finalPay != null ? `$${r.finalPay.toFixed(2)}` : "—"}</div>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer", flexShrink: 0 }}>
+                    <input type="checkbox" checked={r.paid} onChange={() => togglePaid(r)} /> Paid
+                  </label>
+                  <button onClick={() => setExpandedLoginName(expanded ? null : r.account.loginName)} style={{ background: "none", border: "none", color: "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}>
+                    <ChevronDown size={15} style={{ transform: expanded ? "rotate(180deg)" : "none" }} />
+                  </button>
+                </div>
+                {expanded && (
+                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                    {r.jobs.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--text-dim)" }}>No completed jobs with attendance times in this period.</div>
+                    ) : (
+                      <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse" }}>
+                        <thead>
+                          <tr style={{ color: "var(--text-dim)", textAlign: "left" }}>
+                            <th style={{ padding: "3px 6px" }}>Job</th><th>Site</th><th>Onsite</th><th>Offsite</th><th style={{ textAlign: "right" }}>Hours</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {r.jobs.map((j, i) => (
+                            <tr key={i}>
+                              <td style={{ padding: "3px 6px" }}>{j.jobNumber}</td>
+                              <td>{j.siteName}</td>
+                              <td>{fmtDateTime(j.onsiteTime)}</td>
+                              <td>{fmtDateTime(j.offsiteTime)}</td>
+                              <td style={{ textAlign: "right" }}>{j.hours.toFixed(2)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                    {r.adjustments.length > 0 && (
+                      <div style={{ marginTop: 8, fontSize: 11.5, display: "flex", flexDirection: "column", gap: 2 }}>
+                        {r.adjustments.map((a) => (
+                          <div key={a.id} style={{ color: a.type === "addition" ? "var(--ok)" : "var(--breach)" }}>
+                            {a.type === "addition" ? "+" : "-"}${a.amount.toFixed(2)} — {a.note || "(no note)"}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {rows.length === 0 && <Empty text="No patrolman logins yet." />}
+        </div>
+      )}
+
+      <PayAdjustmentsEditor patrolmen={patrolmen} periodAdjustments={periodAdjustments} persistPayAdjustments={persistPayAdjustments} periodStart={periodStart} />
+    </div>
+  );
+}
+
+function PayAdjustmentsEditor({ patrolmen, periodAdjustments, persistPayAdjustments, periodStart }) {
+  const [showForm, setShowForm] = useState(false);
+  const [loginName, setLoginName] = useState(patrolmen[0]?.loginName || "");
+  const [type, setType] = useState("addition");
+  const [amount, setAmount] = useState("");
+  const [note, setNote] = useState("");
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+
+  async function add() {
+    const amt = Number(amount);
+    if (!loginName || !amt || amt <= 0) return;
+    const adjustment = { id: makePayAdjustmentId(), patrolmanLoginName: loginName, date: periodStart, type, amount: amt, note: note.trim() };
+    const ok = await persistPayAdjustments("add", { adjustment });
+    if (ok) { setAmount(""); setNote(""); setShowForm(false); showToast("Adjustment added."); } else showToast("Couldn't add — try again.", "error");
+  }
+  function remove(a) {
+    showConfirm(`Remove this ${a.type} of $${a.amount.toFixed(2)}?`, async () => {
+      const ok = await persistPayAdjustments("remove", { id: a.id });
+      if (!ok) showToast("Couldn't remove — try again.", "error");
+    });
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+        <SectionTitle icon={CreditCard} title="Pay adjustments this period" small />
+        {!showForm && <button style={secondaryBtn} onClick={() => setShowForm(true)}>+ Add adjustment</button>}
+      </div>
+      {showForm && (
+        <div style={{ padding: 12, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel-alt)", marginBottom: 12, maxWidth: 560 }}>
+          <div style={{ display: "flex", gap: 10, marginBottom: 8 }}>
+            <select value={loginName} onChange={(e) => setLoginName(e.target.value)} style={{ ...selectStyle, flex: 1 }}>
+              {patrolmen.map((p) => <option key={p.loginName} value={p.loginName}>{p.displayName || p.loginName}</option>)}
+            </select>
+            <select value={type} onChange={(e) => setType(e.target.value)} style={{ ...selectStyle, width: 120 }}>
+              <option value="addition">Addition</option>
+              <option value="deduction">Deduction</option>
+            </select>
+            <input type="number" min={0} step={0.01} value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Amount" style={{ ...selectStyle, width: 110 }} />
+          </div>
+          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (optional)" style={{ ...selectStyle, width: "100%", marginBottom: 8 }} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={secondaryBtn} onClick={() => setShowForm(false)}>Cancel</button>
+            <button style={primaryBtn} onClick={add}>Add</button>
+          </div>
+        </div>
+      )}
+      {periodAdjustments.length === 0 ? (
+        <div style={{ fontSize: 12, color: "var(--text-dim)" }}>No adjustments this period.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {periodAdjustments.map((a) => {
+            const p = patrolmen.find((pp) => pp.loginName === a.patrolmanLoginName);
+            return (
+              <div key={a.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel)", fontSize: 12 }}>
+                <div style={{ flex: 1 }}>{p?.displayName || a.patrolmanLoginName} — {a.note || "(no note)"}</div>
+                <div style={{ color: a.type === "addition" ? "var(--ok)" : "var(--breach)", fontWeight: 600 }}>{a.type === "addition" ? "+" : "-"}${a.amount.toFixed(2)}</div>
+                <button onClick={() => remove(a)} style={{ background: "none", border: "none", color: "var(--breach)", cursor: "pointer" }}><X size={13} /></button>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -8980,6 +9302,12 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
   const [newContact, setNewContact] = useState(account.contactNumber || "");
   const [editingLicence, setEditingLicence] = useState(false);
   const [newLicence, setNewLicence] = useState(account.securityLicenceNumber || "");
+  const [editingPay, setEditingPay] = useState(false);
+  const [payRate, setPayRate] = useState(account.payRate ?? "");
+  const [bankName, setBankName] = useState(account.bankName || "");
+  const [bankAccountName, setBankAccountName] = useState(account.bankAccountName || "");
+  const [bsb, setBsb] = useState(account.bsb || "");
+  const [bankAccountNumber, setBankAccountNumber] = useState(account.bankAccountNumber || "");
   const [showSendLogin, setShowSendLogin] = useState(false);
   const [copied, setCopied] = useState(false);
   const showToast = useToast();
@@ -9052,6 +9380,19 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
         {account.role === "patrolman" && (
           <button onClick={() => { setNewLicence(account.securityLicenceNumber || ""); setEditingLicence((v) => !v); }} title="Edit security licence number" style={iconBtn}><CreditCard size={13} /></button>
         )}
+        {account.role === "patrolman" && (
+          <button
+            onClick={() => {
+              setPayRate(account.payRate ?? ""); setBankName(account.bankName || ""); setBankAccountName(account.bankAccountName || "");
+              setBsb(account.bsb || ""); setBankAccountNumber(account.bankAccountNumber || "");
+              setEditingPay((v) => !v);
+            }}
+            title="Edit pay rate & bank details"
+            style={iconBtn}
+          >
+            <Landmark size={13} />
+          </button>
+        )}
         <button onClick={() => { update({ active: inactive ? true : false }); showToast(inactive ? "Login reactivated." : "Login deactivated."); }} title={inactive ? "Reactivate login" : "Deactivate login"} style={iconBtn}>
           <Power size={13} color={inactive ? "var(--ok)" : "var(--text-dim)"} />
         </button>
@@ -9094,6 +9435,47 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
           <input value={newLicence} onChange={(e) => setNewLicence(e.target.value)} placeholder="Security licence number" style={{ ...selectStyle, fontSize: 12 }} />
           <button
             onClick={() => { update({ securityLicenceNumber: newLicence.trim() }); setEditingLicence(false); showToast("Security licence number saved."); }}
+            style={secondaryBtn}
+          >
+            Save
+          </button>
+        </div>
+      )}
+      {editingPay && (
+        <div style={{ marginTop: 8, padding: 10, borderRadius: 7, background: "var(--panel-alt)", border: "1px solid var(--border)" }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Pay rate ($/hour)</div>
+              <input type="number" min={0} step={0.5} value={payRate} onChange={(e) => setPayRate(e.target.value)} placeholder="e.g. 35" style={{ ...selectStyle, fontSize: 12 }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Bank name</div>
+              <input value={bankName} onChange={(e) => setBankName(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Account name</div>
+              <input value={bankAccountName} onChange={(e) => setBankAccountName(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            </div>
+            <div style={{ width: 110 }}>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>BSB</div>
+              <input value={bsb} onChange={(e) => setBsb(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            </div>
+            <div style={{ width: 150 }}>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Account number</div>
+              <input value={bankAccountNumber} onChange={(e) => setBankAccountNumber(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            </div>
+          </div>
+          <button
+            onClick={() => {
+              update({
+                payRate: payRate === "" ? null : Number(payRate),
+                bankName: bankName.trim(), bankAccountName: bankAccountName.trim(), bsb: bsb.trim(), bankAccountNumber: bankAccountNumber.trim(),
+              });
+              setEditingPay(false);
+              showToast("Pay details saved.");
+            }}
             style={secondaryBtn}
           >
             Save
