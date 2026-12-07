@@ -11028,6 +11028,14 @@ function RegionsManager({ zones, zoneAreas, persistZoneAreas, permanentPatrolSit
 function RunStartPointEditor({ zoneName, startPoint, persistRunStartPoints }) {
   const [panel, setPanel] = useState(false);
   const [address, setAddress] = useState(startPoint?.address || "");
+  // SiteGeofenceEditor only geocodes initialAddress once, at the moment
+  // it mounts — it was mounting the instant the panel opened (address
+  // still blank for a brand-new point), so the map sat at the default
+  // Sydney center no matter what got typed afterward. mapKey delays
+  // mounting it until "Find on map" is pressed, using whatever's in the
+  // address field right then, and remounts fresh (re-geocoding) each
+  // time it's pressed again after an edit.
+  const [mapKey, setMapKey] = useState(startPoint?.geofence ? 1 : 0);
   const showToast = useToast();
   const showConfirm = useConfirm();
 
@@ -11053,16 +11061,29 @@ function RunStartPointEditor({ zoneName, startPoint, persistRunStartPoints }) {
       {startPoint?.geofence && !panel ? (
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
           <div style={{ fontSize: 12.5 }}>{startPoint.address || "Location set"} · {startPoint.geofence.radiusMeters}m geofence</div>
-          <button onClick={() => { setAddress(startPoint.address || ""); setPanel(true); }} style={secondaryBtn}>Edit</button>
+          <button onClick={() => { setAddress(startPoint.address || ""); setMapKey(1); setPanel(true); }} style={secondaryBtn}>Edit</button>
           <button onClick={remove} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>Remove</button>
         </div>
       ) : !panel ? (
-        <button onClick={() => setPanel(true)} style={{ ...secondaryBtn, marginBottom: 10 }}>+ Set start/finish point</button>
+        <button onClick={() => { setMapKey(0); setPanel(true); }} style={{ ...secondaryBtn, marginBottom: 10 }}>+ Set start/finish point</button>
       ) : null}
       {panel && (
         <div style={{ maxWidth: 560 }}>
-          <Field label="Address"><input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Street, suburb, state — then open the map below" style={selectStyle} /></Field>
-          <SiteGeofenceEditor initialGeofence={startPoint?.geofence} initialAddress={address} zoneAreas={[]} onApply={(geofence) => apply(geofence)} />
+          <Field label="Address">
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); setMapKey((k) => k + 1); } }}
+              placeholder="Street, suburb, state — then press Find on map"
+              style={selectStyle}
+            />
+          </Field>
+          <button onClick={() => setMapKey((k) => k + 1)} disabled={!address.trim()} style={{ ...secondaryBtn, marginBottom: 10, opacity: address.trim() ? 1 : 0.5 }}>
+            Find on map
+          </button>
+          {mapKey > 0 && (
+            <SiteGeofenceEditor key={mapKey} initialGeofence={startPoint?.geofence} initialAddress={address} zoneAreas={[]} onApply={(geofence) => apply(geofence)} />
+          )}
           <button onClick={() => setPanel(false)} style={{ ...secondaryBtn, marginTop: 8 }}>Cancel</button>
         </div>
       )}
