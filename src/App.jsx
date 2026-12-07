@@ -4,7 +4,8 @@ import {
   BarChart3, MapPin, KeyRound, Radio, ChevronRight, X, Copy, Send,
   ShieldAlert, ArrowLeft, Building2, Settings, Lock, Eye, EyeOff,
   Users, UserPlus, Power, Trash2, RotateCcw, Upload, Phone, CalendarDays, Ban,
-  FileText, Download, Archive, Pencil, MessageSquare, Navigation, RefreshCw, Image as ImageIcon, CreditCard, LayoutDashboard, Truck
+  FileText, Download, Archive, Pencil, MessageSquare, Navigation, RefreshCw, Image as ImageIcon, CreditCard, LayoutDashboard, Truck,
+  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown
 } from "lucide-react";
 import {
   STATUS_META, fmtTime, fmtDateTime, isoDateOnly, isoTimeOnly,
@@ -7648,21 +7649,34 @@ function makeIncidentTemplateId() {
   return `tpl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// value is what's actually stored on a question (and on every template
+// already saved) — never renamed, so existing templates keep working.
+// label/icon are purely how it's presented, matching Guard Platform's own
+// type picker. "Multiple photos" has no Guard Platform equivalent (their
+// "Photo" type may already allow more than one) — kept anyway since it's
+// a real, useful distinction once this is patrolman-facing.
 const INCIDENT_QUESTION_TYPES = [
-  "Yes / No",
-  "Text answer",
-  "Number",
-  "Date",
-  "Time",
-  "Photo",
-  "Multiple photos",
-  "Multiple choice",
+  { value: "Text answer", label: "Short answer", icon: Pencil },
+  { value: "Long answer", label: "Long answer", icon: FileText },
+  { value: "Yes / No", label: "Yes / No", icon: CheckSquare },
+  { value: "Multiple choice", label: "Pick one", icon: Circle },
+  { value: "Number", label: "Number", icon: Hash },
+  { value: "Date", label: "Date", icon: CalendarDays },
+  { value: "Time", label: "Time", icon: Clock },
+  { value: "Photo", label: "Photo", icon: Camera },
+  { value: "Multiple photos", label: "Multiple photos", icon: ImageIcon },
+  { value: "Heading / instructions", label: "Heading / instructions", icon: Pin },
 ];
+function incidentQuestionTypeMeta(value) {
+  return INCIDENT_QUESTION_TYPES.find((t) => t.value === value) || INCIDENT_QUESTION_TYPES[0];
+}
 // Every question gets its own fresh options array — sharing one across
 // questions would mean editing one question's choices silently edits them
 // all. "options" is only shown/used when type is "Multiple choice".
+// "Heading / instructions" isn't really a question (no answer, never
+// required) — it's a plain section break in a longer form.
 function makeBlankIncidentQuestion() {
-  return { text: "", type: INCIDENT_QUESTION_TYPES[0], options: ["", ""] };
+  return { text: "", type: INCIDENT_QUESTION_TYPES[0].value, options: ["", ""], instructions: "", required: false };
 }
 
 // Two sub-tabs, matching Guard Platform's own Incident page (minus Shift
@@ -7902,10 +7916,14 @@ function IncidentReportDetail({ report, onBack, onChanged }) {
 // only, same deliberate scoping as the rest of this Control Room pilot —
 // no changes to the real patrolman app.
 function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, permanentPatrolSites }) {
-  const blank = { name: "", questions: [makeBlankIncidentQuestion()], siteIds: [] };
+  const blank = { name: "", description: "", questions: [makeBlankIncidentQuestion()], siteIds: [] };
   const [form, setForm] = useState(blank);
   const [editingId, setEditingId] = useState(null);
   const [showForm, setShowForm] = useState(false);
+  const [formTab, setFormTab] = useState("questions");
+  // null = no picker open; "new" = picking the type for a question about
+  // to be added; a number = changing an existing question's type (its index).
+  const [typePickerFor, setTypePickerFor] = useState(null);
   const [error, setError] = useState("");
   const showToast = useToast();
   const showConfirm = useConfirm();
@@ -7915,8 +7933,24 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
   function setQuestion(i, patch) {
     setForm((f) => ({ ...f, questions: f.questions.map((q, idx) => (idx === i ? { ...q, ...patch } : q)) }));
   }
-  function addQuestion() { setForm((f) => ({ ...f, questions: [...f.questions, makeBlankIncidentQuestion()] })); }
+  function pickType(value) {
+    if (typePickerFor === "new") {
+      setForm((f) => ({ ...f, questions: [...f.questions, { ...makeBlankIncidentQuestion(), type: value }] }));
+    } else if (typeof typePickerFor === "number") {
+      setQuestion(typePickerFor, { type: value });
+    }
+    setTypePickerFor(null);
+  }
   function removeQuestion(i) { setForm((f) => ({ ...f, questions: f.questions.filter((_, idx) => idx !== i) })); }
+  function moveQuestion(i, dir) {
+    setForm((f) => {
+      const j = i + dir;
+      if (j < 0 || j >= f.questions.length) return f;
+      const questions = [...f.questions];
+      [questions[i], questions[j]] = [questions[j], questions[i]];
+      return { ...f, questions };
+    });
+  }
   function setQuestionOption(qIndex, optIndex, value) {
     setForm((f) => ({
       ...f,
@@ -7933,41 +7967,44 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
     setForm((f) => ({ ...f, siteIds: f.siteIds.includes(id) ? f.siteIds.filter((x) => x !== id) : [...f.siteIds, id] }));
   }
 
-  function startNew() { setEditingId(null); setForm(blank); setError(""); setShowForm(true); }
+  function startNew() { setEditingId(null); setForm(blank); setFormTab("questions"); setTypePickerFor(null); setError(""); setShowForm(true); }
   function startEdit(t) {
     setEditingId(t.id);
-    // Templates saved before "Multiple choice" had configurable options
-    // won't have an options array — backfill so editing them doesn't break.
+    // Templates saved before options/instructions/required existed won't
+    // have those fields — backfill so editing them doesn't break.
     const questions = t.questions?.length
-      ? t.questions.map((q) => ({ ...q, options: q.options?.length ? q.options : ["", ""] }))
+      ? t.questions.map((q) => ({ ...q, options: q.options?.length ? q.options : ["", ""], instructions: q.instructions || "", required: !!q.required }))
       : [makeBlankIncidentQuestion()];
-    setForm({ name: t.name || "", questions, siteIds: t.siteIds || [] });
+    setForm({ name: t.name || "", description: t.description || "", questions, siteIds: t.siteIds || [] });
+    setFormTab("questions");
+    setTypePickerFor(null);
     setError("");
     setShowForm(true);
   }
-  function cancel() { setShowForm(false); setEditingId(null); setForm(blank); setError(""); }
+  function cancel() { setShowForm(false); setEditingId(null); setForm(blank); setTypePickerFor(null); setError(""); }
 
   async function save() {
     setError("");
     const name = form.name.trim();
-    if (!name) { setError("Template name is required."); return; }
+    if (!name) { setError("Form name is required."); return; }
     const questions = [];
     for (const q of form.questions) {
       const text = q.text.trim();
       if (!text) continue;
+      const base = { text, type: q.type, instructions: q.instructions.trim(), required: q.type === "Heading / instructions" ? false : !!q.required };
       if (q.type === "Multiple choice") {
         const options = q.options.map((o) => o.trim()).filter(Boolean);
         if (options.length < 2) { setError(`"${text}" needs at least 2 answer options.`); return; }
-        questions.push({ text, type: q.type, options });
+        questions.push({ ...base, options });
       } else {
-        questions.push({ text, type: q.type });
+        questions.push(base);
       }
     }
     if (!questions.length) { setError("Add at least one question."); return; }
-    const record = { name, questions, siteIds: form.siteIds };
+    const record = { name, description: form.description.trim(), questions, siteIds: form.siteIds };
     if (editingId) {
       const ok = await persistIncidentTemplates("update", { id: editingId, record });
-      if (ok) { showToast("Template updated."); cancel(); } else showToast("Couldn't save — try again.", "error");
+      if (ok) { showToast("Form updated."); cancel(); } else showToast("Couldn't save — try again.", "error");
     } else {
       const ok = await persistIncidentTemplates("add", { record: { ...record, id: makeIncidentTemplateId(), createdAt: new Date().toISOString() } });
       if (ok) { showToast(`"${name}" created.`); cancel(); } else showToast("Couldn't create — try again.", "error");
@@ -7977,7 +8014,7 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
   function remove(t) {
     showConfirm(`Delete "${t.name}"? This can't be undone.`, async () => {
       const ok = await persistIncidentTemplates("remove", { id: t.id });
-      if (ok) { if (editingId === t.id) cancel(); showToast("Template deleted."); }
+      if (ok) { if (editingId === t.id) cancel(); showToast("Form deleted."); }
       else showToast("Couldn't delete — try again.", "error");
     });
   }
@@ -7988,20 +8025,35 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
     return names.length ? `Assigned to ${names.join(", ")}` : "Not assigned to any site yet";
   }
 
+  // The dashed "Choose a type…" row, expanding into a tile grid — used
+  // both to pick a brand-new question's type and to change an existing
+  // one's, matching Guard Platform's own picker.
+  function TypeGrid({ onPick }) {
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))", gap: 8, padding: 10, borderRadius: 8, border: "1px dashed var(--border)", background: "var(--panel-alt)" }}>
+        {INCIDENT_QUESTION_TYPES.map(({ value, label, icon: Icon }) => (
+          <button key={value} onClick={() => onPick(value)} style={{ display: "flex", alignItems: "center", gap: 7, padding: "8px 10px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel)", fontSize: 12, cursor: "pointer", textAlign: "left" }}>
+            <Icon size={14} color="var(--text-dim)" /> {label}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
   return (
     <div>
       <div style={{ padding: "10px 14px", borderRadius: 8, background: "#FFFBEB", border: "1px solid var(--warn)", color: "#92400E", fontSize: 12, marginBottom: 18 }}>
-        Templates you create here are stored for real. Patrolmen can't see or submit them yet — that side isn't built, so this is build/management only for now.
+        Forms you create here are stored for real. Patrolmen can't see or submit them yet — that side isn't built, so this is build/management only for now.
       </div>
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
-        <SectionTitle icon={AlertTriangle} title="Your templates" small />
-        {!showForm && <button style={primaryBtn} onClick={startNew}><FileText size={14} /> New template</button>}
+        <SectionTitle icon={AlertTriangle} title="Your forms" small />
+        {!showForm && <button style={primaryBtn} onClick={startNew}><FileText size={14} /> New form</button>}
       </div>
 
       {incidentTemplates.length === 0 && !showForm && (
         <div style={{ borderRadius: 10, border: "1px dashed var(--border)", padding: 30, color: "var(--text-dim)", fontSize: 12.5, textAlign: "center", marginBottom: 20 }}>
-          No templates yet — click "New template" to build your first one.
+          No forms yet — click "New form" to build your first one.
         </div>
       )}
 
@@ -8025,84 +8077,196 @@ function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, perman
       )}
 
       {showForm && (
-        <div style={{ maxWidth: 620 }}>
-          <SectionTitle icon={FileText} title={editingId ? "Edit template" : "New template"} small />
-          <Field label="Template name"><input value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="e.g. Night Lock-up Checklist" style={selectStyle} /></Field>
+        <div style={{ maxWidth: 680 }}>
+          <SectionTitle icon={FileText} title={editingId ? "Edit form" : "New form"} small />
+          <div style={{ display: "flex", gap: 12 }}>
+            <Field label="Form name" style={{ flex: 1 }}><input value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="e.g. Night Lock-up Checklist" style={selectStyle} /></Field>
+            <Field label="Description (shown to guards)" style={{ flex: 1 }}><input value={form.description} onChange={(e) => set("description", e.target.value)} placeholder="e.g. Fill in at the end of every night shift" style={selectStyle} /></Field>
+          </div>
 
-          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", margin: "16px 0 8px" }}>Questions</div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
-            {form.questions.map((q, i) => (
-              <div key={i} style={{ padding: "8px 10px", borderRadius: 8, border: q.type === "Multiple choice" ? "1px solid var(--border)" : "none" }}>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <input
-                    value={q.text}
-                    onChange={(e) => setQuestion(i, { text: e.target.value })}
-                    placeholder="e.g. Were all external doors locked?"
-                    style={{ ...selectStyle, flex: 1 }}
-                  />
-                  <select value={q.type} onChange={(e) => setQuestion(i, { type: e.target.value })} style={{ ...selectStyle, width: 150 }}>
-                    {INCIDENT_QUESTION_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-                  </select>
-                  <button
-                    onClick={() => removeQuestion(i)}
-                    disabled={form.questions.length === 1}
-                    title="Remove question"
-                    style={{ background: "none", border: "none", color: form.questions.length === 1 ? "var(--text-dim)" : "var(--breach)", cursor: form.questions.length === 1 ? "default" : "pointer", padding: 6 }}
-                  >
-                    <X size={15} />
-                  </button>
-                </div>
-                {q.type === "Multiple choice" && (
-                  <div style={{ marginTop: 8, paddingLeft: 4, display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Answer options</div>
-                    {q.options.map((opt, oi) => (
-                      <div key={oi} style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                        <input
-                          value={opt}
-                          onChange={(e) => setQuestionOption(i, oi, e.target.value)}
-                          placeholder={`Option ${oi + 1}`}
-                          style={{ ...selectStyle, flex: 1 }}
-                        />
-                        <button
-                          onClick={() => removeQuestionOption(i, oi)}
-                          disabled={q.options.length <= 2}
-                          title="Remove option"
-                          style={{ background: "none", border: "none", color: q.options.length <= 2 ? "var(--text-dim)" : "var(--breach)", cursor: q.options.length <= 2 ? "default" : "pointer", padding: 6 }}
-                        >
-                          <X size={13} />
-                        </button>
-                      </div>
-                    ))}
-                    <button style={{ ...secondaryBtn, alignSelf: "flex-start", padding: "5px 10px", fontSize: 11.5 }} onClick={() => addQuestionOption(i)}>+ Add option</button>
-                  </div>
-                )}
-              </div>
+          <div style={{ display: "flex", gap: 18, borderBottom: "1px solid var(--border)", marginTop: 10, marginBottom: 16 }}>
+            {[["questions", "Questions"], ["preview", "Preview (what the guard sees)"]].map(([id, label]) => (
+              <button
+                key={id}
+                onClick={() => setFormTab(id)}
+                style={{ background: "none", border: "none", borderBottom: `2px solid ${formTab === id ? "var(--navy)" : "transparent"}`, color: formTab === id ? "var(--text)" : "var(--text-dim)", fontWeight: formTab === id ? 700 : 500, fontSize: 13, padding: "0 0 8px", cursor: "pointer" }}
+              >
+                {label}
+              </button>
             ))}
           </div>
-          <button style={{ ...secondaryBtn, marginBottom: 18 }} onClick={addQuestion}>+ Add question</button>
 
-          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", margin: "0 0 8px" }}>Assign to sites</div>
-          {permanentPatrolSites.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 18 }}>No Permanent Patrol Sites yet — add some first, then come back to assign this template.</div>
-          ) : (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
-              {permanentPatrolSites.map((s) => (
-                <label key={s.id} style={{ display: "inline-flex", alignItems: "center", gap: 7, padding: "6px 12px", borderRadius: 999, border: "1px solid var(--border)", background: form.siteIds.includes(s.id) ? "var(--accent-dim)" : "var(--panel)", fontSize: 12, cursor: "pointer" }}>
-                  <input type="checkbox" checked={form.siteIds.includes(s.id)} onChange={() => toggleSite(s.id)} />
-                  {s.name}
-                </label>
-              ))}
-            </div>
+          {formTab === "questions" && (
+            <>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 10 }}>
+                {form.questions.map((q, i) => {
+                  const meta = incidentQuestionTypeMeta(q.type);
+                  const Icon = meta.icon;
+                  return (
+                    <div key={i} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                        <button onClick={() => setTypePickerFor(typePickerFor === i ? null : i)} style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 9px", borderRadius: 999, border: "1px solid var(--border)", background: "var(--panel-alt)", fontSize: 11, fontWeight: 600, color: "var(--text-dim)", cursor: "pointer" }}>
+                          <Icon size={12} /> {meta.label}
+                        </button>
+                        <div style={{ flex: 1 }} />
+                        <button onClick={() => moveQuestion(i, -1)} disabled={i === 0} title="Move up" style={{ background: "none", border: "1px solid var(--border)", borderRadius: 6, padding: 4, color: i === 0 ? "var(--text-dim)" : "var(--text)", cursor: i === 0 ? "default" : "pointer" }}><ChevronUp size={14} /></button>
+                        <button onClick={() => moveQuestion(i, 1)} disabled={i === form.questions.length - 1} title="Move down" style={{ background: "none", border: "1px solid var(--border)", borderRadius: 6, padding: 4, color: i === form.questions.length - 1 ? "var(--text-dim)" : "var(--text)", cursor: i === form.questions.length - 1 ? "default" : "pointer" }}><ChevronDown size={14} /></button>
+                        <button
+                          onClick={() => removeQuestion(i)}
+                          disabled={form.questions.length === 1}
+                          title="Delete"
+                          style={{ ...secondaryBtn, padding: "4px 10px", fontSize: 11.5, color: form.questions.length === 1 ? "var(--text-dim)" : "var(--breach)", borderColor: form.questions.length === 1 ? "var(--border)" : "var(--breach)", cursor: form.questions.length === 1 ? "default" : "pointer" }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+
+                      {typePickerFor === i ? (
+                        <TypeGrid onPick={pickType} />
+                      ) : (
+                        <>
+                          <input
+                            value={q.text}
+                            onChange={(e) => setQuestion(i, { text: e.target.value })}
+                            placeholder={q.type === "Heading / instructions" ? "Heading text" : "e.g. Were all external doors locked?"}
+                            style={{ ...selectStyle, width: "100%", marginBottom: 8 }}
+                          />
+                          <input
+                            value={q.instructions}
+                            onChange={(e) => setQuestion(i, { instructions: e.target.value })}
+                            placeholder={q.type === "Heading / instructions" ? "Body text shown under the heading (optional)" : "Extra instructions (optional)"}
+                            style={{ ...selectStyle, width: "100%", marginBottom: 8 }}
+                          />
+                          {q.type === "Multiple choice" && (
+                            <div style={{ marginBottom: 8, paddingLeft: 4, display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Answer options</div>
+                              {q.options.map((opt, oi) => (
+                                <div key={oi} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                                  <input
+                                    value={opt}
+                                    onChange={(e) => setQuestionOption(i, oi, e.target.value)}
+                                    placeholder={`Option ${oi + 1}`}
+                                    style={{ ...selectStyle, flex: 1 }}
+                                  />
+                                  <button
+                                    onClick={() => removeQuestionOption(i, oi)}
+                                    disabled={q.options.length <= 2}
+                                    title="Remove option"
+                                    style={{ background: "none", border: "none", color: q.options.length <= 2 ? "var(--text-dim)" : "var(--breach)", cursor: q.options.length <= 2 ? "default" : "pointer", padding: 6 }}
+                                  >
+                                    <X size={13} />
+                                  </button>
+                                </div>
+                              ))}
+                              <button style={{ ...secondaryBtn, alignSelf: "flex-start", padding: "5px 10px", fontSize: 11.5 }} onClick={() => addQuestionOption(i)}>+ Add option</button>
+                            </div>
+                          )}
+                          {q.type !== "Heading / instructions" && (
+                            <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                              <input type="checkbox" checked={q.required} onChange={(e) => setQuestion(i, { required: e.target.checked })} /> Must be answered
+                            </label>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {typePickerFor === "new" ? (
+                <div style={{ marginBottom: 18 }}><TypeGrid onPick={pickType} /></div>
+              ) : (
+                <button style={{ ...secondaryBtn, marginBottom: 18 }} onClick={() => setTypePickerFor("new")}>+ Add question</button>
+              )}
+
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", margin: "0 0 8px" }}>Assign to sites</div>
+              {permanentPatrolSites.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 18 }}>No Permanent Patrol Sites yet — add some first, then come back to assign this form.</div>
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                  {permanentPatrolSites.map((s) => (
+                    <label key={s.id} style={{ display: "inline-flex", alignItems: "center", gap: 7, padding: "6px 12px", borderRadius: 999, border: "1px solid var(--border)", background: form.siteIds.includes(s.id) ? "var(--accent-dim)" : "var(--panel)", fontSize: 12, cursor: "pointer" }}>
+                      <input type="checkbox" checked={form.siteIds.includes(s.id)} onChange={() => toggleSite(s.id)} />
+                      {s.name}
+                    </label>
+                  ))}
+                </div>
+              )}
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 18 }}>Only patrolmen rostered to these sites will see this form, once that side is built.</div>
+            </>
           )}
-          <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 18 }}>Only patrolmen rostered to these sites will see this template, once that side is built.</div>
+
+          {formTab === "preview" && (
+            <IncidentFormPreview name={form.name} description={form.description} questions={form.questions} />
+          )}
 
           {error && <div style={{ color: "var(--breach)", fontSize: 12, marginBottom: 12 }}>{error}</div>}
           <div style={{ display: "flex", gap: 8 }}>
             <button style={secondaryBtn} onClick={cancel}>Cancel</button>
-            <button style={primaryBtn} onClick={save}>{editingId ? "Save changes" : "Create template"}</button>
+            <button style={primaryBtn} onClick={save}>{editingId ? "Save changes" : "Create form"}</button>
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// Read-only-ish mock of what a patrolman would eventually see — local
+// state only, nothing here is saved or submitted anywhere (that side
+// still isn't built — see the banner above).
+function IncidentFormPreview({ name, description, questions }) {
+  const [answers, setAnswers] = useState({});
+  function setAnswer(i, value) { setAnswers((a) => ({ ...a, [i]: value })); }
+
+  return (
+    <div style={{ maxWidth: 480, padding: 16, borderRadius: 10, border: "1px solid var(--border)", background: "var(--panel-alt)", marginBottom: 18 }}>
+      <div style={{ fontSize: 15, fontWeight: 700 }}>{name || "Untitled form"}</div>
+      {description && <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 2 }}>{description}</div>}
+      <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 16 }}>
+        {questions.filter((q) => q.text.trim()).map((q, i) => {
+          if (q.type === "Heading / instructions") {
+            return (
+              <div key={i}>
+                <div style={{ fontSize: 13.5, fontWeight: 700 }}>{q.text}</div>
+                {q.instructions && <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 2 }}>{q.instructions}</div>}
+              </div>
+            );
+          }
+          return (
+            <div key={i}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 2 }}>{q.text}{q.required && <span style={{ color: "var(--breach)" }}> *</span>}</div>
+              {q.instructions && <div style={{ fontSize: 11, color: "var(--text-dim)", marginBottom: 6 }}>{q.instructions}</div>}
+              {q.type === "Text answer" && <input value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)" }} />}
+              {q.type === "Long answer" && <UpperTextarea rows={3} value={answers[i] || ""} onChange={(v) => setAnswer(i, v)} style={{ ...selectStyle, background: "var(--panel)", resize: "vertical", fontFamily: "var(--sans)" }} />}
+              {q.type === "Number" && <input type="number" value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 140 }} />}
+              {q.type === "Date" && <input type="date" value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 170 }} />}
+              {q.type === "Time" && <Time24Input value={answers[i] || ""} onChange={(e) => setAnswer(i, e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 120 }} />}
+              {q.type === "Yes / No" && (
+                <div style={{ display: "inline-flex", border: "1px solid var(--border)", borderRadius: 7, overflow: "hidden" }}>
+                  {["Yes", "No"].map((opt) => (
+                    <button key={opt} onClick={() => setAnswer(i, opt)} style={{ padding: "6px 14px", fontSize: 12, fontWeight: 600, border: "none", cursor: "pointer", background: answers[i] === opt ? "var(--navy)" : "var(--panel)", color: answers[i] === opt ? "#fff" : "var(--text)" }}>{opt}</button>
+                  ))}
+                </div>
+              )}
+              {q.type === "Multiple choice" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {q.options.filter(Boolean).map((opt, oi) => (
+                    <label key={oi} style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
+                      <input type="radio" name={`preview-${i}`} checked={answers[i] === opt} onChange={() => setAnswer(i, opt)} /> {opt}
+                    </label>
+                  ))}
+                </div>
+              )}
+              {(q.type === "Photo" || q.type === "Multiple photos") && (
+                <div style={{ width: 88, height: 88, borderRadius: 6, border: "1px dashed var(--border)", background: "var(--panel)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, color: "var(--text-dim)" }}>
+                  <Camera size={17} /><span style={{ fontSize: 10 }}>{q.type === "Multiple photos" ? "Add photos" : "Take photo"}</span>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {questions.filter((q) => q.text.trim()).length === 0 && <div style={{ fontSize: 12.5, color: "var(--text-dim)" }}>Add some questions to see the preview.</div>}
+      </div>
     </div>
   );
 }
