@@ -23,6 +23,7 @@ import { getPushStatus, enableJobAlerts, disableJobAlerts, resyncJobAlertsIfEnab
 import { reverseGeocode, fetchStaticMap, forwardGeocode } from "./geocode.js";
 import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPhotoUrl } from "./jobPhotos.js";
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
+import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from "./incidentReports.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -5870,6 +5871,7 @@ function StandDownNotices({ jobs, session, persist }) {
 
 function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) {
   const [selectedId, setSelectedId] = useState(null);
+  const [showIncidentForm, setShowIncidentForm] = useState(false);
   // Excludes "scheduled" jobs — they're assigned already (Control Room
   // picks the patrolman up front), but shouldn't appear here, beep, or
   // bank a push notification until promote-scheduled-jobs.js's cron pops
@@ -5892,7 +5894,12 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
       )}
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <SectionTitle icon={ShieldAlert} title={`My jobs — ${todaysRun}`} />
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <SectionTitle icon={ShieldAlert} title={`My jobs — ${todaysRun}`} />
+        <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
+          <AlertTriangle size={14} /> Report incident
+        </button>
+      </div>
       {mine.length === 0 ? (
         <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
       ) : (
@@ -5900,6 +5907,162 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
           {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={roster} />)}
         </div>
       )}
+      {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
+    </div>
+  );
+}
+
+const INCIDENT_CATEGORIES = ["Hazard / Safety", "Security breach", "Property damage", "Medical", "Suspicious activity", "Equipment fault", "Other"];
+const INCIDENT_SEVERITIES = ["Low", "Medium", "High", "Critical"];
+
+// Not tied to any dispatched job — an incident can happen during a patrol
+// with no active job at all, so this is its own standalone modal rather
+// than living inside JobDetailPatrolman. Photo capture/watermarking mirrors
+// that same component's pattern exactly (see watermarkPhoto/resizePhotoPlain
+// and addPhotosFromFiles's own comments above) — a draft id stands in for
+// the eventual report id as the upload path's folder, since the real id
+// isn't assigned until the report is actually created server-side.
+function IncidentReportModal({ session, onClose }) {
+  const draftIdRef = useRef(`incdraft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const [siteName, setSiteName] = useState("");
+  const [category, setCategory] = useState(INCIDENT_CATEGORIES[0]);
+  const [severity, setSeverity] = useState(INCIDENT_SEVERITIES[0]);
+  const [summary, setSummary] = useState("");
+  const [details, setDetails] = useState("");
+  const [photos, setPhotos] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [submitBusy, setSubmitBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [submitted, setSubmitted] = useState(null);
+  const cameraFileRef = useRef(null);
+  const galleryFileRef = useRef(null);
+  const showToast = useToast();
+
+  async function addPhotosFromFiles(files, buildPhoto) {
+    const toAdd = files.slice(0, MAX_ATTENDANCE_PHOTOS - photos.length);
+    if (!toAdd.length) return;
+    setBusy(true);
+    const entries = [];
+    for (const f of toAdd) {
+      try {
+        const photo = await buildPhoto(f);
+        entries.push({ photo: { ...photo, localId: `${Date.now()}-${Math.random().toString(36).slice(2)}` }, file: f });
+      } catch (err) { /* skip bad file */ }
+    }
+    setPhotos((p) => [...p, ...entries.map((e) => e.photo)]);
+    setBusy(false);
+    entries.forEach(({ photo, file }) => {
+      uploadOriginalPhoto(draftIdRef.current, file).then((originalPath) => {
+        if (originalPath) setPhotos((p) => p.map((ph) => (ph.localId === photo.localId ? { ...ph, originalPath } : ph)));
+      });
+    });
+  }
+
+  async function handleCameraFiles(e) {
+    const files = Array.from(e.target.files || []);
+    setBusy(true);
+    const location = await getCurrentLocation();
+    const locationName = location ? await reverseGeocode(location.lat, location.lon) : null;
+    await addPhotosFromFiles(files, (f) => watermarkPhoto(f, "Incident", location, locationName));
+    e.target.value = "";
+  }
+  async function handleGalleryFiles(e) {
+    const files = Array.from(e.target.files || []);
+    await addPhotosFromFiles(files, resizePhotoPlain);
+    e.target.value = "";
+  }
+
+  async function submit() {
+    if (!summary.trim() || submitBusy) return;
+    setSubmitBusy(true);
+    setError("");
+    try {
+      const location = await getCurrentLocation();
+      const locationName = location ? await reverseGeocode(location.lat, location.lon) : null;
+      const report = await submitIncidentReport({
+        siteName: siteName.trim(),
+        category, severity,
+        summary: summary.trim(),
+        details: details.trim(),
+        photos: photos.map(({ localId, ...rest }) => rest),
+        location: location ? { lat: location.lat, lon: location.lon } : null,
+        locationName,
+      });
+      setSubmitted(report);
+      showToast(`Incident reported — ${report.id}.`);
+    } catch (err) {
+      setError(err.message || "Couldn't submit this report — try again.");
+    }
+    setSubmitBusy(false);
+  }
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000000aa", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 10, width: 480, maxWidth: "100%", maxHeight: "90vh", overflowY: "auto", padding: 20 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <SectionTitle icon={AlertTriangle} title="Report incident" small />
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-dim)", cursor: "pointer" }}><X size={16} /></button>
+        </div>
+
+        {submitted ? (
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ok)", fontSize: 13, fontWeight: 700, marginBottom: 8 }}>
+              <CheckCircle2 size={15} /> Reported as {submitted.id}
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginBottom: 16 }}>Control room will review this report.</div>
+            <button onClick={onClose} style={{ ...primaryBtn, width: "100%", justifyContent: "center" }}>Done</button>
+          </div>
+        ) : (
+          <div>
+            <Field label="Site / location"><input value={siteName} onChange={(e) => setSiteName(e.target.value)} placeholder="e.g. Gate 19, Kyeemagh Ave" style={selectStyle} /></Field>
+            <div style={{ display: "flex", gap: 12 }}>
+              <Field label="Category" style={{ flex: 1 }}>
+                <select value={category} onChange={(e) => setCategory(e.target.value)} style={selectStyle}>
+                  {INCIDENT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </Field>
+              <Field label="Severity" style={{ flex: 1 }}>
+                <select value={severity} onChange={(e) => setSeverity(e.target.value)} style={selectStyle}>
+                  {INCIDENT_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+              </Field>
+            </div>
+            <Field label="What happened"><input value={summary} onChange={(e) => setSummary(e.target.value)} placeholder="Short description" style={selectStyle} /></Field>
+            <Field label="Details (optional)"><UpperTextarea rows={3} value={details} onChange={setDetails} style={{ ...selectStyle, resize: "vertical", fontFamily: "var(--sans)" }} /></Field>
+
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", margin: "4px 0 8px" }}>Photos</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {photos.map((p, i) => (
+                <div key={i} style={{ position: "relative" }}>
+                  <img src={p.dataUrl} alt="" style={{ width: 72, height: 72, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)" }} />
+                  <button onClick={() => setPhotos(photos.filter((_, idx) => idx !== i))} style={{ position: "absolute", top: -6, right: -6, background: "var(--breach)", border: "none", borderRadius: "50%", width: 18, height: 18, color: "#fff", cursor: "pointer" }}><X size={11} /></button>
+                </div>
+              ))}
+              {photos.length < MAX_ATTENDANCE_PHOTOS && (
+                <>
+                  <button onClick={() => cameraFileRef.current?.click()} disabled={busy} style={{ width: 72, height: 72, borderRadius: 6, border: "1px dashed var(--border)", background: "var(--panel-alt)", color: "var(--text-dim)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, cursor: "pointer" }}>
+                    <Camera size={16} /><span style={{ fontSize: 10 }}>{busy ? "…" : "Take photo"}</span>
+                  </button>
+                  <button onClick={() => galleryFileRef.current?.click()} disabled={busy} style={{ width: 72, height: 72, borderRadius: 6, border: "1px dashed var(--border)", background: "var(--panel-alt)", color: "var(--text-dim)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, cursor: "pointer" }}>
+                    <ImageIcon size={16} /><span style={{ fontSize: 10 }}>{busy ? "…" : "Gallery"}</span>
+                  </button>
+                </>
+              )}
+              <input ref={cameraFileRef} type="file" accept="image/*" capture="environment" multiple hidden onChange={handleCameraFiles} />
+              <input ref={galleryFileRef} type="file" accept="image/*" multiple hidden onChange={handleGalleryFiles} />
+            </div>
+
+            {error && (
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 7, marginTop: 12, padding: 12, borderRadius: 8, border: "1px solid var(--breach)", background: "#FEF2F2", color: "#B91C1C", fontSize: 12.5, fontWeight: 600 }}>
+                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} /> {error}
+              </div>
+            )}
+            <button disabled={!summary.trim() || submitBusy} onClick={submit} style={{ ...primaryBtn, width: "100%", marginTop: 16, justifyContent: "center", opacity: summary.trim() && !submitBusy ? 1 : 0.4 }}>
+              <Send size={14} /> {submitBusy ? "Submitting…" : "Submit report"}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -6381,6 +6544,7 @@ function DetailRow({ icon: Icon, label, value }) {
 
 function ProviderView({ session, jobs, persist, now }) {
   const [selectedId, setSelectedId] = useState(null);
+  const [showIncidentForm, setShowIncidentForm] = useState(false);
   const mine = jobs.filter((j) => j.assigneeId === session.id && j.status !== "scheduled").sort((a, b) => new Date(b.dispatchTime) - new Date(a.dispatchTime));
   const selected = mine.find((j) => j.id === selectedId);
 
@@ -6392,7 +6556,12 @@ function ProviderView({ session, jobs, persist, now }) {
     <div style={{ padding: 20 }}>
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <SectionTitle icon={Truck} title="My jobs" />
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <SectionTitle icon={Truck} title="My jobs" />
+        <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
+          <AlertTriangle size={14} /> Report incident
+        </button>
+      </div>
       {mine.length === 0 ? (
         <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
       ) : (
@@ -6400,6 +6569,7 @@ function ProviderView({ session, jobs, persist, now }) {
           {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={[]} hideMonitoring />)}
         </div>
       )}
+      {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
     </div>
   );
 }
@@ -7495,12 +7665,243 @@ function makeBlankIncidentQuestion() {
   return { text: "", type: INCIDENT_QUESTION_TYPES[0], options: ["", ""] };
 }
 
+// Two sub-tabs, matching Guard Platform's own Incident page (minus Shift
+// log, scoped out of this round): the real reports patrolmen/providers
+// submit from the field, and the pre-existing custom checklist template
+// builder (Site forms) — still Dan-only/build-management-only, unrelated
+// to report submission.
+function ControlRoomIncidentManager({ incidentTemplates, persistIncidentTemplates, permanentPatrolSites }) {
+  const [subTab, setSubTab] = useState("reports");
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
+        {[["reports", "Incident reports"], ["forms", "Site forms"]].map(([id, label]) => (
+          <button
+            key={id}
+            onClick={() => setSubTab(id)}
+            style={{
+              padding: "7px 14px", borderRadius: 999, border: `1px solid ${subTab === id ? "var(--navy)" : "var(--border)"}`,
+              background: subTab === id ? "var(--navy)" : "var(--panel)", color: subTab === id ? "#fff" : "var(--text)",
+              fontSize: 12.5, fontWeight: 600, cursor: "pointer",
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {subTab === "reports" && <IncidentReportsReview permanentPatrolSites={permanentPatrolSites} />}
+      {subTab === "forms" && (
+        <IncidentSiteForms incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} permanentPatrolSites={permanentPatrolSites} />
+      )}
+    </div>
+  );
+}
+
+const INCIDENT_STATUS_META = {
+  to_review: { label: "To review", color: "var(--warn)" },
+  reviewed: { label: "Reviewed", color: "var(--ok)" },
+  sent: { label: "Sent to customer", color: "var(--info)" },
+};
+const INCIDENT_SEVERITY_COLOR = { Low: "var(--text-dim)", Medium: "var(--warn)", High: "var(--breach)", Critical: "var(--breach)" };
+
+// Real reports patrolmen/providers submit via IncidentReportModal — list +
+// review, same filter-bar shape as Guard Platform's own Incidents page
+// (customer/site/guard dropdowns left out of this first pass — there's no
+// real volume yet to make picking from a dropdown worth it over the plain
+// search box; worth adding once reports are actually flowing in).
+function IncidentReportsReview({ permanentPatrolSites }) {
+  const [reports, setReports] = useState(null);
+  const [error, setError] = useState("");
+  const [selectedId, setSelectedId] = useState(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+
+  async function load() {
+    try {
+      setReports(await fetchIncidentReports());
+      setError("");
+    } catch (e) {
+      setError("Couldn't load incident reports.");
+    }
+  }
+  useEffect(() => { load(); }, []);
+
+  if (reports === null) return <Empty text={error || "Loading incident reports…"} />;
+
+  const q = search.trim().toLowerCase();
+  const filtered = reports
+    .filter((r) => !statusFilter || r.status === statusFilter)
+    .filter((r) => !categoryFilter || r.category === categoryFilter)
+    .filter((r) => !dateFrom || r.reportedAt >= dateFrom)
+    .filter((r) => !dateTo || r.reportedAt <= `${dateTo}T23:59:59`)
+    .filter((r) => !q || [r.id, r.siteName, r.summary, r.reporterName].some((v) => (v || "").toLowerCase().includes(q)))
+    .sort((a, b) => new Date(b.reportedAt) - new Date(a.reportedAt));
+
+  const selected = reports.find((r) => r.id === selectedId);
+  if (selected) {
+    return (
+      <IncidentReportDetail
+        report={selected}
+        onBack={() => setSelectedId(null)}
+        onChanged={(updated) => setReports((rs) => rs.map((r) => (r.id === updated.id ? updated : r)))}
+      />
+    );
+  }
+
+  const toReviewCount = reports.filter((r) => r.status === "to_review").length;
+
+  return (
+    <div>
+      <div style={{ marginBottom: 14 }}>
+        <div style={{ fontSize: 16, fontWeight: 700 }}>Incidents</div>
+        <div style={{ fontSize: 12, color: "var(--text-dim)" }}>{toReviewCount} report{toReviewCount === 1 ? "" : "s"} to review</div>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap", marginBottom: 16, padding: 12, borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)" }}>
+        <Field label="From" style={{ marginBottom: 0 }}><input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 150 }} /></Field>
+        <Field label="To" style={{ marginBottom: 0 }}><input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 150 }} /></Field>
+        <Field label="Status" style={{ marginBottom: 0 }}>
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 150 }}>
+            <option value="">All</option>
+            {Object.entries(INCIDENT_STATUS_META).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Category" style={{ marginBottom: 0 }}>
+          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 170 }}>
+            <option value="">All</option>
+            {INCIDENT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </Field>
+        <Field label="Search" style={{ marginBottom: 0, flex: "1 1 180px" }}>
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Words, guard, INC-…" style={{ ...selectStyle, background: "var(--panel)" }} />
+        </Field>
+      </div>
+
+      {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+      {filtered.length === 0 ? (
+        <Empty text={reports.length === 0 ? "No incident reports yet." : "No reports match these filters."} />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {filtered.map((r) => {
+            const meta = INCIDENT_STATUS_META[r.status] || { label: r.status, color: "var(--text-dim)" };
+            return (
+              <div key={r.id} onClick={() => setSelectedId(r.id)} style={{ padding: "12px 14px", borderRadius: 8, background: "var(--panel)", border: "1px solid var(--border)", cursor: "pointer" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+                  <div style={{ fontFamily: "var(--mono)", fontSize: 11.5, color: "var(--text-dim)", width: 96, flexShrink: 0 }}>
+                    <div>{r.id}</div>
+                    <div style={{ fontSize: 10, marginTop: 2 }}>{fmtDateTime(r.reportedAt)}</div>
+                  </div>
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{r.summary}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
+                      {r.siteName || "No site given"} · {r.category}{r.photos?.length ? ` · ${r.photos.length} photo${r.photos.length === 1 ? "" : "s"}` : ""}
+                    </div>
+                  </div>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, color: INCIDENT_SEVERITY_COLOR[r.severity] || "var(--text-dim)", width: 60 }}>{r.severity}</span>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", color: meta.color, border: `1px solid ${meta.color}55`, background: `${meta.color}18`, padding: "3px 8px", borderRadius: 20, flexShrink: 0 }}>{meta.label}</span>
+                  <div style={{ fontSize: 11, color: "var(--text-dim)", width: 110, textAlign: "right", flexShrink: 0 }}>{r.reporterName}</div>
+                  <ChevronRight size={15} color="var(--text-dim)" style={{ flexShrink: 0 }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function IncidentReportDetail({ report, onBack, onChanged }) {
+  const [status, setStatus] = useState(report.status);
+  const [severity, setSeverity] = useState(report.severity);
+  const [category, setCategory] = useState(report.category);
+  const [reviewNotes, setReviewNotes] = useState(report.reviewNotes || "");
+  const [busy, setBusy] = useState(false);
+  const showToast = useToast();
+
+  const hasChanges = status !== report.status || severity !== report.severity || category !== report.category || reviewNotes !== (report.reviewNotes || "");
+
+  async function save() {
+    setBusy(true);
+    try {
+      const updated = await reviewIncidentReport(report.id, { status, severity, category, reviewNotes });
+      onChanged(updated);
+      showToast("Report updated.");
+    } catch (err) {
+      showToast(err.message || "Couldn't save — try again.", "error");
+    }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ maxWidth: 640 }}>
+      <button onClick={onBack} style={backBtn}><ArrowLeft size={13} /> Back to list</button>
+      <SectionTitle icon={AlertTriangle} title={`${report.id} — ${report.summary}`} small />
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14 }}>
+        {fmtDateTime(report.reportedAt)} · Reported by {report.reporterName} ({report.reporterRole}){report.siteName ? ` · ${report.siteName}` : ""}
+      </div>
+
+      {report.details && <div style={{ fontSize: 13, marginBottom: 14, whiteSpace: "pre-wrap" }}>{report.details}</div>}
+
+      {report.locationName && (
+        <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14, display: "flex", alignItems: "center", gap: 6 }}>
+          <MapPin size={13} /> {report.locationName}
+        </div>
+      )}
+
+      {report.photos?.length > 0 && (
+        <div style={{ marginBottom: 18 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", marginBottom: 8 }}>Photos</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {report.photos.map((p, i) => (
+              <img
+                key={i} src={p.dataUrl} alt="" onClick={() => p.originalPath && openOriginalPhoto(p.originalPath, showToast)}
+                style={{ width: 96, height: 96, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)", cursor: p.originalPath ? "pointer" : "default" }}
+                title={p.originalPath ? "View original" : ""}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 12 }}>
+        <Field label="Category" style={{ flex: 1 }}>
+          <select value={category} onChange={(e) => setCategory(e.target.value)} style={selectStyle}>
+            {INCIDENT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </Field>
+        <Field label="Severity" style={{ flex: 1 }}>
+          <select value={severity} onChange={(e) => setSeverity(e.target.value)} style={selectStyle}>
+            {INCIDENT_SEVERITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </Field>
+        <Field label="Status" style={{ flex: 1 }}>
+          <select value={status} onChange={(e) => setStatus(e.target.value)} style={selectStyle}>
+            {Object.entries(INCIDENT_STATUS_META).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+          </select>
+        </Field>
+      </div>
+      <Field label="Review notes"><UpperTextarea rows={3} value={reviewNotes} onChange={setReviewNotes} style={{ ...selectStyle, resize: "vertical", fontFamily: "var(--sans)" }} /></Field>
+
+      <button disabled={!hasChanges || busy} onClick={save} style={{ ...primaryBtn, opacity: hasChanges && !busy ? 1 : 0.4, cursor: hasChanges && !busy ? "pointer" : "not-allowed" }}>
+        <CheckCircle2 size={14} /> {busy ? "Saving…" : "Save changes"}
+      </button>
+      {report.reviewedAt && (
+        <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginTop: 10 }}>Last reviewed {fmtDateTime(report.reviewedAt)} by {report.reviewedByName}</div>
+      )}
+    </div>
+  );
+}
+
 // Build and manage custom incident report templates — real storage (see
 // INCIDENT_TEMPLATES_KEY), Dan-only for now like the rest of this pilot.
 // Nothing patrolman-facing reads these yet: this is the build/manage side
 // only, same deliberate scoping as the rest of this Control Room pilot —
 // no changes to the real patrolman app.
-function ControlRoomIncidentManager({ incidentTemplates, persistIncidentTemplates, permanentPatrolSites }) {
+function IncidentSiteForms({ incidentTemplates, persistIncidentTemplates, permanentPatrolSites }) {
   const blank = { name: "", questions: [makeBlankIncidentQuestion()], siteIds: [] };
   const [form, setForm] = useState(blank);
   const [editingId, setEditingId] = useState(null);
