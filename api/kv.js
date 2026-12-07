@@ -24,6 +24,7 @@ const INCIDENT_TEMPLATES_KEY = "ops:incidentTemplates";
 const PUBLISHED_WEEKS_KEY = "ops:publishedWeeks";
 const PAY_ADJUSTMENTS_KEY = "ops:payAdjustments";
 const PAY_PERIOD_STATUS_KEY = "ops:payPeriodStatus";
+const RUN_START_POINTS_KEY = "ops:runStartPoints";
 
 // Patrol Ops (Regions, Patrol Sites, Run Sheets) is a private pilot for
 // one manager login right now, not every manager — mirrors the client's
@@ -72,6 +73,26 @@ function applyZoneAreasOp(current, op, payload) {
     }
     default:
       throw new Error(`Unknown zone areas op: ${op}`);
+  }
+}
+
+// Upserts by zoneName — same shape as applyZoneAreasOp, one shared
+// start/finish geofence per run/zone (see api/patrol-runs.js, which reads
+// this directly to gate starting/finishing a patrol run).
+function applyRunStartPointsOp(current, op, payload) {
+  switch (op) {
+    case "set": {
+      const point = payload?.point;
+      if (!point?.zoneName) throw new Error("point.zoneName is required");
+      const idx = current.findIndex((p) => p.zoneName === point.zoneName);
+      return idx === -1 ? [...current, point] : current.map((p, i) => (i === idx ? point : p));
+    }
+    case "remove": {
+      if (!payload?.zoneName) throw new Error("zoneName is required");
+      return current.filter((p) => p.zoneName !== payload.zoneName);
+    }
+    default:
+      throw new Error(`Unknown run start points op: ${op}`);
   }
 }
 
@@ -202,6 +223,7 @@ const DAN_ONLY_PILOT_KEYS = {
   [PUBLISHED_WEEKS_KEY]: applyPublishedWeeksOp,
   [PAY_ADJUSTMENTS_KEY]: applyPayAdjustmentsOp,
   [PAY_PERIOD_STATUS_KEY]: applyPayPeriodStatusOp,
+  [RUN_START_POINTS_KEY]: applyRunStartPointsOp,
 };
 
 const PUBLIC_READ_KEYS = new Set(["ops:logo", "ops:companyName"]);

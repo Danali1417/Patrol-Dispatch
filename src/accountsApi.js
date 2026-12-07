@@ -41,6 +41,11 @@ export async function updateAccount(loginName, role, patch) {
   return data.account;
 }
 
+export async function updateMyAccount(patch) {
+  const data = await accountsFetch({ method: "PATCH", body: JSON.stringify({ action: "selfUpdate", patch }) });
+  return data.account;
+}
+
 export async function resetPassword(loginName, role, newPassword) {
   await accountsFetch({ method: "PATCH", body: JSON.stringify({ action: "resetPassword", loginName, role, newPassword }) });
 }

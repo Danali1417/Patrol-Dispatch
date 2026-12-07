@@ -16,7 +16,7 @@ import {
 } from "./reportUtils.js";
 import { restoreSession, login as apiLogin, logout as apiLogout, setOnUnauthorized } from "./auth.js";
 import {
-  listAccounts, createAccount as apiCreateAccount, updateAccount as apiUpdateAccount,
+  listAccounts, createAccount as apiCreateAccount, updateAccount as apiUpdateAccount, updateMyAccount,
   resetPassword as apiResetPassword, changeOwnPassword as apiChangeOwnPassword,
   deleteAccount as apiDeleteAccount, bulkUpdateAccounts as apiBulkUpdateAccounts,
 } from "./accountsApi.js";
@@ -30,6 +30,7 @@ import {
   fetchMyShifts, respondToShift, clockShift, suggestTimesheet,
   fetchAllShifts, createShift, cancelShift, editShift, reviewTimesheet,
 } from "./patrolShifts.js";
+import { fetchMyRuns, startRun, visitRunSite, finishRun, fetchTodaysRunLogs } from "./patrolRuns.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -77,6 +78,11 @@ const RUN_SHEETS_KEY = "ops:runSheets";
 // editor, its area here goes stale under the old name until re-saved —
 // an accepted gap while this stays a single-login pilot.
 const ZONE_AREAS_KEY = "ops:zoneAreas";
+// A shared start/finish geofence for a run/zone's patrolmen — same
+// upsert-by-zoneName shape as ZONE_AREAS_KEY above, just a point+radius
+// instead of a drawn polygon. Read directly by api/patrol-runs.js to gate
+// starting/finishing a Run Sheet, not through this generic Dan-only path.
+const RUN_START_POINTS_KEY = "ops:runStartPoints";
 // The contracted, visited-on-a-recurring-basis sites — their own record
 // (customer, address, notes, region, geofence, patrol schedule), kept
 // entirely separate from `ops:sites` above, which is alarm-response/
@@ -212,6 +218,19 @@ function applyZoneAreasOpLocal(current, op, payload) {
       return idx === -1 ? [...current, payload.zoneArea] : current.map((z, i) => (i === idx ? payload.zoneArea : z));
     }
     case "remove": return current.filter((z) => z.zoneName !== payload.zoneName);
+    default: return current;
+  }
+}
+
+// Same idea as applyZoneAreasOpLocal, for a run/zone's shared
+// start/finish point — mirrors applyRunStartPointsOp in api/kv.js.
+function applyRunStartPointsOpLocal(current, op, payload) {
+  switch (op) {
+    case "set": {
+      const idx = current.findIndex((p) => p.zoneName === payload.point.zoneName);
+      return idx === -1 ? [...current, payload.point] : current.map((p, i) => (i === idx ? payload.point : p));
+    }
+    case "remove": return current.filter((p) => p.zoneName !== payload.zoneName);
     default: return current;
   }
 }
@@ -816,6 +835,7 @@ export default function SentrylinePrototype() {
   const [publishedWeeks, setPublishedWeeks] = useState([]);
   const [payAdjustments, setPayAdjustments] = useState([]);
   const [payPeriodStatus, setPayPeriodStatus] = useState([]);
+  const [runStartPoints, setRunStartPoints] = useState([]);
   const [roster, setRoster] = useState([]);
   const [outcomePhrases, setOutcomePhrases] = useState([]);
   const [monitoringCompanies, setMonitoringCompanies] = useState([]);
@@ -1091,6 +1111,14 @@ export default function SentrylinePrototype() {
     })();
     (async () => {
       try {
+        const res = await window.storage.get(RUN_START_POINTS_KEY);
+        setRunStartPoints(res?.value ? JSON.parse(res.value) : []);
+      } catch (e) {
+        if (!isMissingKeyError(e)) console.error("Failed to load run start points.", e);
+      }
+    })();
+    (async () => {
+      try {
         const res = await window.storage.get(INCIDENT_TEMPLATES_KEY);
         setIncidentTemplates(res?.value ? JSON.parse(res.value) : []);
       } catch (e) {
@@ -1353,6 +1381,19 @@ export default function SentrylinePrototype() {
     try {
       const res = await window.storage.applyOp(ZONE_AREAS_KEY, op, payload);
       setZoneAreas(JSON.parse(res.value));
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    }
+  }, []);
+
+  // Same op-based pattern as persistRunSheets above.
+  const persistRunStartPoints = useCallback(async (op, payload) => {
+    setRunStartPoints((prev) => applyRunStartPointsOpLocal(prev, op, payload));
+    try {
+      const res = await window.storage.applyOp(RUN_START_POINTS_KEY, op, payload);
+      setRunStartPoints(JSON.parse(res.value));
       return true;
     } catch (e) {
       console.error(e);
@@ -1654,7 +1695,7 @@ export default function SentrylinePrototype() {
           {!accountsLoaded || !sitesLoaded ? (
             <div style={{ padding: 40, color: "var(--text-dim)" }}>Loading dispatch board…</div>
           ) : session.role === "manager" ? (
-            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments} payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
+            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments} payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
           ) : session.role === "operator" ? (
             <OperatorView session={session} jobs={jobs} accounts={accounts} sites={sites} persistSites={persistSites} zones={zones} roster={roster} persistRoster={persistRoster} persist={persistJobs} now={now} companyName={companyName} logoUrl={logoUrl} monitoringCompanies={monitoringCompanies} bureaus={bureaus} />
           ) : session.role === "provider" ? (
@@ -5941,6 +5982,10 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
   const [subTab, setSubTab] = useState("jobs");
+  const [myAccount, setMyAccount] = useState(null);
+  useEffect(() => {
+    listAccounts().then((accts) => setMyAccount(accts.find((a) => a.loginName === session.loginName && a.role === session.role) || null)).catch(() => {});
+  }, [session.loginName, session.role]);
   // Excludes "scheduled" jobs — they're assigned already (Control Room
   // picks the patrolman up front), but shouldn't appear here, beep, or
   // bank a push notification until promote-scheduled-jobs.js's cron pops
@@ -5963,8 +6008,14 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
       )}
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-        {[["jobs", "My Jobs"], ["schedule", "My Schedule"]].map(([id, label]) => (
+      {myAccount && missingDocumentTypes(myAccount).length > 0 && (
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 7, marginBottom: 12, padding: "8px 12px", borderRadius: 8, border: "1px solid var(--warn)", background: "#FFFBEB", color: "#92400E", fontSize: 11.5 }}>
+          <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          Missing document{missingDocumentTypes(myAccount).length === 1 ? "" : "s"}: {missingDocumentTypes(myAccount).join(", ")} — upload from My Profile when you can.
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        {[["jobs", "My Jobs"], ["schedule", "My Schedule"], ["run", "My Run"], ["profile", "My Profile"]].map(([id, label]) => (
           <button
             key={id}
             onClick={() => setSubTab(id)}
@@ -5996,9 +6047,21 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
         </>
       )}
       {subTab === "schedule" && <PatrolShiftsView />}
+      {subTab === "run" && <MyRunView />}
+      {subTab === "profile" && (myAccount ? <MyProfileView session={session} account={myAccount} setAccount={setMyAccount} /> : <Empty text="Loading…" />)}
       {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
     </div>
   );
+}
+
+// Patrolman/provider self-service profile documents — required types
+// still let someone work if missing (see missingDocumentTypes below),
+// they just show up flagged to the patrolman and to Dan in Staff. "Other"
+// is a free-text label, not itself required.
+const REQUIRED_DOCUMENT_TYPES = ["Security licence", "Driver's licence", "Visa / work rights"];
+function missingDocumentTypes(account) {
+  const have = new Set((account?.documents || []).map((d) => d.type));
+  return REQUIRED_DOCUMENT_TYPES.filter((t) => !have.has(t));
 }
 
 const INCIDENT_CATEGORIES = ["Hazard / Safety", "Security breach", "Property damage", "Medical", "Suspicious activity", "Equipment fault", "Other"];
@@ -6329,6 +6392,271 @@ function ShiftCorrectionForm({ shift, onDone, onCancel }) {
       <div style={{ display: "flex", gap: 8 }}>
         <button onClick={onCancel} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }}>Cancel</button>
         <button disabled={busy} onClick={submit} style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }}>{busy ? "Submitting…" : "Submit"}</button>
+      </div>
+    </div>
+  );
+}
+
+// A patrolman's assigned multi-site Run Sheet — start at the run's shared
+// geofenced start/finish point (see RunStartPointEditor in Control
+// Room), tap off each site as it's visited, then finish back at the
+// same point. Separate from "My Schedule" above (a single-site shift's
+// own geofence) — a run spans several sites sharing one start/finish.
+function MyRunView() {
+  const [runs, setRuns] = useState(null);
+  const [error, setError] = useState("");
+
+  async function load() {
+    try { setRuns(await fetchMyRuns()); setError(""); } catch (e) { setError(e.message || "Couldn't load your run."); }
+  }
+  useEffect(() => { load(); }, []);
+
+  if (error) return <div style={{ color: "var(--breach)", fontSize: 12.5 }}>{error}</div>;
+  if (runs === null) return <Empty text="Loading…" />;
+  if (runs.length === 0) return <Empty text="No run sheet assigned to you yet." />;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 520 }}>
+      {runs.map((r) => <MyRunCard key={r.runSheet.id} data={r} onChanged={load} />)}
+    </div>
+  );
+}
+
+function MyRunCard({ data, onChanged }) {
+  const { runSheet, startPoint, log } = data;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const showToast = useToast();
+
+  const started = !!log?.startedAt;
+  const finished = !!log?.finishedAt;
+  const visitedIds = new Set((log?.siteVisits || []).map((v) => v.siteId));
+  const allVisited = runSheet.sites.length > 0 && runSheet.sites.every((s) => visitedIds.has(s.id));
+
+  async function doStart() {
+    setBusy(true); setError("");
+    try {
+      const location = await getCurrentLocation();
+      const result = await startRun({ runSheetId: runSheet.id, lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy });
+      if (!result.ok) setError(result.error);
+      else { showToast("Run started."); onChanged(); }
+    } catch (e) { setError(e.message || "Couldn't start the run."); }
+    setBusy(false);
+  }
+
+  async function doVisit(siteId) {
+    setBusy(true); setError("");
+    try {
+      await visitRunSite({ runSheetId: runSheet.id, siteId });
+      onChanged();
+    } catch (e) { setError(e.message || "Couldn't log that visit."); }
+    setBusy(false);
+  }
+
+  async function doFinish() {
+    setBusy(true); setError("");
+    try {
+      const location = await getCurrentLocation();
+      const result = await finishRun({ runSheetId: runSheet.id, lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy });
+      if (!result.ok) setError(result.error);
+      else { showToast("Run finished."); onChanged(); }
+    } catch (e) { setError(e.message || "Couldn't finish the run."); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+      <div style={{ fontSize: 13.5, fontWeight: 700 }}>{runSheet.name}</div>
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 2 }}>{runSheet.region} · {runSheet.sites.length} site{runSheet.sites.length === 1 ? "" : "s"}</div>
+      {startPoint?.address && <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginTop: 2 }}>Start/finish: {startPoint.address}</div>}
+
+      {!started ? (
+        <button disabled={busy} onClick={doStart} style={{ ...primaryBtn, marginTop: 10 }}>{busy ? "Starting…" : "Start run"}</button>
+      ) : (
+        <>
+          <div style={{ fontSize: 11.5, color: "var(--ok)", marginTop: 10 }}>Started {fmtTime(log.startedAt)}</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+            {runSheet.sites.map((s) => {
+              const visited = visitedIds.has(s.id);
+              return (
+                <button
+                  key={s.id} disabled={busy || finished || visited}
+                  onClick={() => doVisit(s.id)}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 8, padding: "8px 10px", borderRadius: 7, textAlign: "left",
+                    border: `1px solid ${visited ? "var(--ok)" : "var(--border)"}`, background: visited ? "#F0FDF4" : "var(--panel-alt)",
+                    cursor: busy || finished || visited ? "default" : "pointer",
+                  }}
+                >
+                  <CheckCircle2 size={15} color={visited ? "var(--ok)" : "var(--text-dim)"} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>{s.name}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{visited ? `Visited ${fmtTime(log.siteVisits.find((v) => v.siteId === s.id).visitedAt)}` : (s.address || "")}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          {finished ? (
+            <div style={{ fontSize: 11.5, color: "var(--ok)", marginTop: 10, fontWeight: 600 }}>Finished {fmtTime(log.finishedAt)}</div>
+          ) : (
+            <button disabled={busy || !allVisited} onClick={doFinish} style={{ ...primaryBtn, marginTop: 10, opacity: allVisited ? 1 : 0.5 }}>
+              {busy ? "Finishing…" : allVisited ? "Finish run" : `Visit all sites to finish (${visitedIds.size}/${runSheet.sites.length})`}
+            </button>
+          )}
+        </>
+      )}
+      {error && <div style={{ color: "var(--breach)", fontSize: 11.5, marginTop: 8 }}>{error}</div>}
+    </div>
+  );
+}
+
+// A patrolman/provider's own profile — contact/bank details they can
+// edit themselves (saves immediately, same trust level as any other
+// profile field), and the compliance documents they upload themselves.
+// A required document that's missing never blocks anything — it just
+// shows up flagged here and to Dan in Staff (see missingDocumentTypes).
+function MyProfileView({ session, account, setAccount }) {
+  const [contactNumber, setContactNumber] = useState(account.contactNumber || "");
+  const [securityLicenceNumber, setSecurityLicenceNumber] = useState(account.securityLicenceNumber || "");
+  const [bankName, setBankName] = useState(account.bankName || "");
+  const [bankAccountName, setBankAccountName] = useState(account.bankAccountName || "");
+  const [bsb, setBsb] = useState(account.bsb || "");
+  const [bankAccountNumber, setBankAccountNumber] = useState(account.bankAccountNumber || "");
+  const [saving, setSaving] = useState(false);
+  const showToast = useToast();
+
+  async function saveProfile() {
+    setSaving(true);
+    try {
+      const updated = await updateMyAccount({
+        contactNumber: contactNumber.trim(), securityLicenceNumber: securityLicenceNumber.trim(),
+        bankName: bankName.trim(), bankAccountName: bankAccountName.trim(), bsb: bsb.trim(), bankAccountNumber: bankAccountNumber.trim(),
+      });
+      setAccount(updated);
+      showToast("Profile saved.");
+    } catch (e) { showToast(e.message || "Couldn't save — try again.", "error"); }
+    setSaving(false);
+  }
+
+  async function saveDocuments(documents) {
+    try {
+      const updated = await updateMyAccount({ documents });
+      setAccount(updated);
+    } catch (e) { showToast(e.message || "Couldn't save that document — try again.", "error"); }
+  }
+
+  const missing = missingDocumentTypes(account);
+
+  return (
+    <div style={{ maxWidth: 520 }}>
+      <SectionTitle icon={Users} title="My Profile" />
+      {missing.length > 0 && (
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 7, marginBottom: 14, padding: 10, borderRadius: 8, border: "1px solid var(--warn)", background: "#FFFBEB", color: "#92400E", fontSize: 12 }}>
+          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+          Missing document{missing.length === 1 ? "" : "s"}: {missing.join(", ")}. You can still work — upload {missing.length === 1 ? "it" : "them"} below when you can.
+        </div>
+      )}
+
+      <SectionTitle icon={Phone} title="Contact & licence" small />
+      <Field label="Contact number"><input value={contactNumber} onChange={(e) => setContactNumber(e.target.value)} style={selectStyle} /></Field>
+      <Field label="Security licence number"><input value={securityLicenceNumber} onChange={(e) => setSecurityLicenceNumber(e.target.value)} style={selectStyle} /></Field>
+
+      <div style={{ height: 14 }} />
+      <SectionTitle icon={Landmark} title="Bank details" small />
+      <div style={{ display: "flex", gap: 10 }}>
+        <Field label="Bank name" style={{ flex: 1 }}><input value={bankName} onChange={(e) => setBankName(e.target.value)} style={selectStyle} /></Field>
+        <Field label="Account name" style={{ flex: 1 }}><input value={bankAccountName} onChange={(e) => setBankAccountName(e.target.value)} style={selectStyle} /></Field>
+      </div>
+      <div style={{ display: "flex", gap: 10 }}>
+        <Field label="BSB" style={{ width: 120 }}><input value={bsb} onChange={(e) => setBsb(e.target.value)} style={selectStyle} /></Field>
+        <Field label="Account number" style={{ flex: 1 }}><input value={bankAccountNumber} onChange={(e) => setBankAccountNumber(e.target.value)} style={selectStyle} /></Field>
+      </div>
+      <button disabled={saving} onClick={saveProfile} style={{ ...primaryBtn, marginTop: 6, marginBottom: 20 }}>{saving ? "Saving…" : "Save"}</button>
+
+      <SectionTitle icon={FileText} title="Documents" small />
+      <MyDocumentsEditor documents={account.documents || []} onSave={saveDocuments} />
+    </div>
+  );
+}
+
+function MyDocumentsEditor({ documents, onSave }) {
+  const [otherLabel, setOtherLabel] = useState("");
+  const [busyType, setBusyType] = useState(null);
+  const showToast = useToast();
+  const fileRefs = useRef({});
+
+  const byType = new Map(documents.filter((d) => d.type !== "Other").map((d) => [d.type, d]));
+  const others = documents.filter((d) => d.type === "Other");
+
+  async function handleUpload(type, label, file) {
+    if (!file) return;
+    setBusyType(type);
+    try {
+      const path = await uploadOriginalPhoto(`doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, file);
+      if (!path) { showToast("Couldn't upload that file — try again.", "error"); setBusyType(null); return; }
+      const next = [
+        ...documents.filter((d) => !(d.type === type && d.type !== "Other")),
+        { id: `doc_${Date.now()}`, type, label, path, uploadedAt: new Date().toISOString() },
+      ];
+      await onSave(next);
+      showToast("Document uploaded.");
+      if (type === "Other") setOtherLabel("");
+    } finally {
+      setBusyType(null);
+    }
+  }
+
+  function removeDoc(id) {
+    onSave(documents.filter((d) => d.id !== id));
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {REQUIRED_DOCUMENT_TYPES.map((type) => {
+        const doc = byType.get(type);
+        return (
+          <div key={type} style={{ padding: "9px 12px", borderRadius: 7, border: `1px solid ${doc ? "var(--border)" : "var(--warn)"}`, background: "var(--panel)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{type}</div>
+                <div style={{ fontSize: 11, color: doc ? "var(--text-dim)" : "var(--warn)" }}>
+                  {doc ? `Uploaded ${fmtDateTime(doc.uploadedAt)}` : "Missing — upload when you can"}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {doc && <button onClick={() => openOriginalPhoto(doc.path, showToast)} style={{ ...secondaryBtn, fontSize: 11, padding: "5px 9px" }}>View</button>}
+                <input ref={(el) => (fileRefs.current[type] = el)} type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => handleUpload(type, type, e.target.files?.[0])} />
+                <button disabled={busyType === type} onClick={() => fileRefs.current[type]?.click()} style={{ ...secondaryBtn, fontSize: 11, padding: "5px 9px" }}>
+                  {busyType === type ? "Uploading…" : doc ? "Replace" : "Upload"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+
+      {others.map((doc) => (
+        <div key={doc.id} style={{ padding: "9px 12px", borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel)" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{doc.label || "Other document"}</div>
+              <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Uploaded {fmtDateTime(doc.uploadedAt)}</div>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button onClick={() => openOriginalPhoto(doc.path, showToast)} style={{ ...secondaryBtn, fontSize: 11, padding: "5px 9px" }}>View</button>
+              <button onClick={() => removeDoc(doc.id)} style={{ ...secondaryBtn, fontSize: 11, padding: "5px 9px", color: "var(--breach)" }}>Remove</button>
+            </div>
+          </div>
+        </div>
+      ))}
+
+      <div style={{ padding: "9px 12px", borderRadius: 7, border: "1px dashed var(--border)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <input value={otherLabel} onChange={(e) => setOtherLabel(e.target.value)} placeholder="Other document name (e.g. First aid certificate)" style={{ ...selectStyle, fontSize: 12, flex: 1, minWidth: 180 }} />
+        <input ref={(el) => (fileRefs.current["Other"] = el)} type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => handleUpload("Other", otherLabel.trim() || "Other document", e.target.files?.[0])} />
+        <button disabled={!otherLabel.trim() || busyType === "Other"} onClick={() => fileRefs.current["Other"]?.click()} style={{ ...secondaryBtn, fontSize: 11.5, opacity: otherLabel.trim() ? 1 : 0.5 }}>
+          {busyType === "Other" ? "Uploading…" : "+ Add"}
+        </button>
       </div>
     </div>
   );
@@ -6813,6 +7141,10 @@ function ProviderView({ session, jobs, persist, now }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
   const [subTab, setSubTab] = useState("jobs");
+  const [myAccount, setMyAccount] = useState(null);
+  useEffect(() => {
+    listAccounts().then((accts) => setMyAccount(accts.find((a) => a.loginName === session.loginName && a.role === session.role) || null)).catch(() => {});
+  }, [session.loginName, session.role]);
   const mine = jobs.filter((j) => j.assigneeId === session.id && j.status !== "scheduled").sort((a, b) => new Date(b.dispatchTime) - new Date(a.dispatchTime));
   const selected = mine.find((j) => j.id === selectedId);
 
@@ -6824,8 +7156,14 @@ function ProviderView({ session, jobs, persist, now }) {
     <div style={{ padding: 20 }}>
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-        {[["jobs", "My Jobs"], ["schedule", "My Schedule"]].map(([id, label]) => (
+      {myAccount && missingDocumentTypes(myAccount).length > 0 && (
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 7, marginBottom: 12, padding: "8px 12px", borderRadius: 8, border: "1px solid var(--warn)", background: "#FFFBEB", color: "#92400E", fontSize: 11.5 }}>
+          <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          Missing document{missingDocumentTypes(myAccount).length === 1 ? "" : "s"}: {missingDocumentTypes(myAccount).join(", ")} — upload from My Profile when you can.
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        {[["jobs", "My Jobs"], ["schedule", "My Schedule"], ["run", "My Run"], ["profile", "My Profile"]].map(([id, label]) => (
           <button
             key={id}
             onClick={() => setSubTab(id)}
@@ -6857,6 +7195,8 @@ function ProviderView({ session, jobs, persist, now }) {
         </>
       )}
       {subTab === "schedule" && <PatrolShiftsView />}
+      {subTab === "run" && <MyRunView />}
+      {subTab === "profile" && (myAccount ? <MyProfileView session={session} account={myAccount} setAccount={setMyAccount} /> : <Empty text="Loading…" />)}
       {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
     </div>
   );
@@ -7089,7 +7429,7 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
    MANAGER VIEW — create & manage logins
 ---------------------------------------------------------------- */
 
-function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
+function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
   const showConfirm = useConfirm();
   const showToast = useToast();
 
@@ -7116,6 +7456,7 @@ function ManagerView({ session, accounts, setAccounts, zones, persistZones, site
       session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones}
       sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets}
       zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites}
+      runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints}
       incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates}
       publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks}
       payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments}
@@ -7157,7 +7498,7 @@ function ManagerClassicOrNew(props) {
   return isDan ? <ControlRoomShell {...props} /> : <ManagerClassicTools {...props} />;
 }
 
-function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, now, onResetJobs }) {
+function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, now, onResetJobs }) {
   const [tab, setTab] = useState("accounts");
   const isDan = isDanLogin(session);
   return (
@@ -7185,7 +7526,7 @@ function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZon
         {tab === "accounts" && <AccountsManager accounts={accounts} setAccounts={setAccounts} zones={zones} session={session} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} />}
         {tab === "phrases" && <OutcomePhrasesEditor outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} />}
         {tab === "clients" && <ClientListsManager monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} />}
-        {tab === "sites" && <SitesManager roster={roster} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} accounts={accounts} setAccounts={setAccounts} session={session} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} />}
+        {tab === "sites" && <SitesManager roster={roster} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} accounts={accounts} setAccounts={setAccounts} session={session} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints} />}
         {tab === "roster" && <RosterView zones={zones} accounts={accounts} roster={roster} persistRoster={persistRoster} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} />}
         {tab === "logs" && <Logs jobs={jobs.filter((j) => j.status !== "scheduled")} now={now} role="manager" companyName={companyName} logoUrl={logoUrl} roster={roster} responseRate={responseRate} bureauRates={bureauRates} monitoringRates={monitoringRates} />}
       </div>
@@ -7198,7 +7539,7 @@ function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZon
 // so nothing Dan could do before is unreachable now, it's just not the
 // default view any more.
 function ControlRoomShell(props) {
-  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
+  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
   const [tab, setTab] = useState("dashboard");
   const patrolmen = accounts.filter((a) => a.role === "patrolman");
   const providers = accounts.filter((a) => a.role === "provider");
@@ -7275,6 +7616,7 @@ function ControlRoomShell(props) {
               zones={zones} accounts={accounts}
               zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas}
               permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites}
+              runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints}
               runSheets={runSheets} persistRunSheets={persistRunSheets} roster={roster}
             />
           )}
@@ -9833,9 +10175,11 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
   const [bsb, setBsb] = useState(account.bsb || "");
   const [bankAccountNumber, setBankAccountNumber] = useState(account.bankAccountNumber || "");
   const [showSendLogin, setShowSendLogin] = useState(false);
+  const [showDocs, setShowDocs] = useState(false);
   const [copied, setCopied] = useState(false);
   const showToast = useToast();
   const showConfirm = useConfirm();
+  const missingDocs = account.role === "patrolman" || account.role === "provider" ? missingDocumentTypes(account) : [];
 
   async function update(patch) {
     try {
@@ -9891,6 +10235,7 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
           </div>
           <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
             {account.displayName}{account.run ? ` · ${account.run}` : ""}{account.shift ? ` · ${account.shift}` : ""}{account.contactNumber ? ` · ${account.contactNumber}` : ""}{account.securityLicenceNumber ? ` · Lic ${account.securityLicenceNumber}` : ""}{inactive ? " · deactivated" : ""}
+            {missingDocs.length > 0 && <span style={{ color: "var(--warn)", fontWeight: 600 }}> · Missing: {missingDocs.join(", ")}</span>}
           </div>
         </div>
         {account.role === "patrolman" && (
@@ -9915,6 +10260,11 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
             style={iconBtn}
           >
             <Landmark size={13} />
+          </button>
+        )}
+        {(account.role === "patrolman" || account.role === "provider") && (
+          <button onClick={() => setShowDocs((v) => !v)} title="View documents" style={{ ...iconBtn, position: "relative" }}>
+            <FileText size={13} color={missingDocs.length > 0 ? "var(--warn)" : undefined} />
           </button>
         )}
         <button onClick={() => { update({ active: inactive ? true : false }); showToast(inactive ? "Login reactivated." : "Login deactivated."); }} title={inactive ? "Reactivate login" : "Deactivate login"} style={iconBtn}>
@@ -10006,6 +10356,28 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
           </button>
         </div>
       )}
+      {showDocs && (
+        <div style={{ marginTop: 8, padding: 10, borderRadius: 7, background: "var(--panel-alt)", border: "1px solid var(--border)" }}>
+          <div style={{ fontSize: 11, color: "var(--text-dim)", marginBottom: 8 }}>View-only — {account.displayName} manages these from their own My Profile.</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {REQUIRED_DOCUMENT_TYPES.map((type) => {
+              const doc = (account.documents || []).find((d) => d.type === type);
+              return (
+                <div key={type} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, fontSize: 12 }}>
+                  <span>{type}{!doc && <span style={{ color: "var(--warn)" }}> — missing</span>}</span>
+                  {doc && <button onClick={() => openOriginalPhoto(doc.path, showToast)} style={{ ...secondaryBtn, fontSize: 11, padding: "4px 8px" }}>View</button>}
+                </div>
+              );
+            })}
+            {(account.documents || []).filter((d) => d.type === "Other").map((doc) => (
+              <div key={doc.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, fontSize: 12 }}>
+                <span>{doc.label || "Other document"}</span>
+                <button onClick={() => openOriginalPhoto(doc.path, showToast)} style={{ ...secondaryBtn, fontSize: 11, padding: "4px 8px" }}>View</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {editingPw && (
         <div style={{ marginTop: 8 }}>
           <div style={{ fontSize: 11, color: "var(--text-dim)", marginBottom: 6 }}>Existing passwords can't be viewed — set a new one and share it now via "Send login details".</div>
@@ -10036,7 +10408,7 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
    SITES & RUNS MANAGER
 ---------------------------------------------------------------- */
 
-function SitesManager({ roster = [], zones, persistZones, sites, persistSites, accounts, setAccounts, session, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites }) {
+function SitesManager({ roster = [], zones, persistZones, sites, persistSites, accounts, setAccounts, session, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints }) {
   return (
     <div>
       <ZonesEditor zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} accounts={accounts} setAccounts={setAccounts} />
@@ -10049,6 +10421,7 @@ function SitesManager({ roster = [], zones, persistZones, sites, persistSites, a
             zones={zones} accounts={accounts}
             zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas}
             permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites}
+            runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints}
             runSheets={runSheets} persistRunSheets={persistRunSheets} roster={roster}
           />
         </>
@@ -10538,7 +10911,7 @@ function makeRunSheetId() {
 // named, ordered group of sites for one patrol, optionally bulk-loaded
 // from a region). No clock-in gate or patrolman-side execution yet —
 // this is Control Room grouping/scheduling only.
-function PatrolOpsManager({ zones, accounts, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runSheets, persistRunSheets, roster = [] }) {
+function PatrolOpsManager({ zones, accounts, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, runSheets, persistRunSheets, roster = [] }) {
   const [subTab, setSubTab] = useState("regions");
   const tabs = [["regions", "Regions"], ["sites", "Permanent Patrol Sites"], ["runs", "Run Sheets"]];
 
@@ -10558,7 +10931,7 @@ function PatrolOpsManager({ zones, accounts, zoneAreas, persistZoneAreas, perman
           </button>
         ))}
       </div>
-      {subTab === "regions" && <RegionsManager zones={zones} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} />}
+      {subTab === "regions" && <RegionsManager zones={zones} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints} />}
       {subTab === "sites" && <PermanentPatrolSitesEditor zones={zones} zoneAreas={zoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} />}
       {subTab === "runs" && (
         <RunSheetsManager zones={zones} accounts={accounts} zoneAreas={zoneAreas} permanentPatrolSites={permanentPatrolSites} runSheets={runSheets} persistRunSheets={persistRunSheets} roster={roster} />
@@ -10576,10 +10949,11 @@ function PatrolOpsManager({ zones, accounts, zoneAreas, persistZoneAreas, perman
 // screen — shows its map editor plus every Permanent Patrol Site already
 // assigned to it, instead of an accordion that pushes everything else
 // down the page.
-function RegionsManager({ zones, zoneAreas, persistZoneAreas, permanentPatrolSites }) {
+function RegionsManager({ zones, zoneAreas, persistZoneAreas, permanentPatrolSites, runStartPoints, persistRunStartPoints }) {
   const [selected, setSelected] = useState(zones[0] || null);
   const areaByZone = useMemo(() => new Map(zoneAreas.map((z) => [z.zoneName, z])), [zoneAreas]);
   const area = selected ? areaByZone.get(selected) : null;
+  const startPoint = selected ? runStartPoints.find((p) => p.zoneName === selected) : null;
   const sitesInRegion = selected ? permanentPatrolSites.filter((s) => s.region === selected) : [];
 
   return (
@@ -10619,6 +10993,7 @@ function RegionsManager({ zones, zoneAreas, persistZoneAreas, permanentPatrolSit
               <>
                 {/* Keyed by region: the map is built once per editor, so each region gets its own fresh map with its own saved shape. */}
                 <RegionAreaEditor key={selected} zoneName={selected} zoneArea={area} persistZoneAreas={persistZoneAreas} />
+                <RunStartPointEditor key={`${selected}-start`} zoneName={selected} startPoint={startPoint} persistRunStartPoints={persistRunStartPoints} />
                 <div style={{ marginTop: 22 }}>
                   <SectionTitle icon={MapPin} title={`Sites in "${selected}"`} small />
                   {sitesInRegion.length === 0 ? (
@@ -10639,6 +11014,56 @@ function RegionsManager({ zones, zoneAreas, persistZoneAreas, permanentPatrolSit
               <Empty text="Select a region on the left." />
             )}
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// One shared geofenced start/finish point per run/zone — reuses
+// SiteGeofenceEditor exactly as PermanentPatrolSitesEditor does, just
+// upserted by zoneName (see applyRunStartPointsOpLocal) instead of a
+// site id. Read directly by api/patrol-runs.js to gate a patrolman
+// starting/finishing today's Run Sheet for this run.
+function RunStartPointEditor({ zoneName, startPoint, persistRunStartPoints }) {
+  const [panel, setPanel] = useState(false);
+  const [address, setAddress] = useState(startPoint?.address || "");
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+
+  async function apply(geofence) {
+    const ok = await persistRunStartPoints("set", { point: { zoneName, address: address.trim(), geofence } });
+    if (ok) { showToast("Start/finish point saved."); setPanel(false); }
+    else showToast("Couldn't save — try again.", "error");
+  }
+
+  function remove() {
+    showConfirm(`Remove the start/finish point for "${zoneName}"? Patrolmen won't be able to start or finish this run's sheet until a new one is set.`, async () => {
+      const ok = await persistRunStartPoints("remove", { zoneName });
+      if (ok) showToast("Start/finish point removed.");
+    });
+  }
+
+  return (
+    <div style={{ marginTop: 22 }}>
+      <SectionTitle icon={Pin} title={`Start / finish point for "${zoneName}"`} small />
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10, maxWidth: 700 }}>
+        Patrolmen on this run have to be here, geofenced, to start and to finish today's Run Sheet — one shared spot for everyone on "{zoneName}".
+      </div>
+      {startPoint?.geofence && !panel ? (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 12.5 }}>{startPoint.address || "Location set"} · {startPoint.geofence.radiusMeters}m geofence</div>
+          <button onClick={() => { setAddress(startPoint.address || ""); setPanel(true); }} style={secondaryBtn}>Edit</button>
+          <button onClick={remove} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>Remove</button>
+        </div>
+      ) : !panel ? (
+        <button onClick={() => setPanel(true)} style={{ ...secondaryBtn, marginBottom: 10 }}>+ Set start/finish point</button>
+      ) : null}
+      {panel && (
+        <div style={{ maxWidth: 560 }}>
+          <Field label="Address"><input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Street, suburb, state — then open the map below" style={selectStyle} /></Field>
+          <SiteGeofenceEditor initialGeofence={startPoint?.geofence} initialAddress={address} zoneAreas={[]} onApply={(geofence) => apply(geofence)} />
+          <button onClick={() => setPanel(false)} style={{ ...secondaryBtn, marginTop: 8 }}>Cancel</button>
         </div>
       )}
     </div>
@@ -11899,8 +12324,11 @@ function RunSheetsManager({ zones, accounts, zoneAreas, permanentPatrolSites, ru
   const [editingId, setEditingId] = useState(null);
   const [error, setError] = useState("");
   const [siteQuery, setSiteQuery] = useState("");
+  const [todaysLogs, setTodaysLogs] = useState([]);
   const showToast = useToast();
   const showConfirm = useConfirm();
+
+  useEffect(() => { fetchTodaysRunLogs().then(setTodaysLogs).catch(() => {}); }, []);
 
   const areaByZone = useMemo(() => new Map(zoneAreas.map((z) => [z.zoneName, z])), [zoneAreas]);
   const recordById = useMemo(() => new Map(permanentPatrolSites.map((r) => [r.id, r])), [permanentPatrolSites]);
@@ -12046,6 +12474,8 @@ function RunSheetsManager({ zones, accounts, zoneAreas, permanentPatrolSites, ru
       <div style={{ display: "flex", flexDirection: "column", gap: 6, maxWidth: 720 }}>
         {runSheets.map((rs) => {
           const today = rosteredToday(rs.region);
+          const log = todaysLogs.find((l) => l.runSheetId === rs.id);
+          const progress = !log ? "not started today" : log.finishedAt ? `finished ${fmtTime(log.finishedAt)}` : `started ${fmtTime(log.startedAt)} — ${log.siteVisits.length}/${(rs.siteIds || []).length} sites visited`;
           return (
             <div key={rs.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, background: "var(--panel)", border: "1px solid var(--border)" }}>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -12053,6 +12483,7 @@ function RunSheetsManager({ zones, accounts, zoneAreas, permanentPatrolSites, ru
                 <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
                   {(rs.siteIds || []).length} site(s) · {rs.region ? <>Region <b>{rs.region}</b> · {today.length ? `today: ${today.join(", ")}` : <span style={{ color: "var(--warn)" }}>no one rostered today</span>}</> : <span style={{ color: "var(--warn)" }}>not assigned to a region</span>}
                 </div>
+                <div style={{ fontSize: 11, color: log?.finishedAt ? "var(--ok)" : log ? "var(--text-dim)" : "var(--warn)" }}>Today: {progress}</div>
               </div>
               <button onClick={() => startEdit(rs)} title="Edit" style={iconBtn}><RotateCcw size={13} /></button>
               <button onClick={() => remove(rs)} title="Delete" style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>

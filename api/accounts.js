@@ -14,6 +14,22 @@ function sanitize(account) {
   return safe;
 }
 
+// Bank/pay/document fields are sensitive — GET used to return every
+// account's full record (sanitize() only ever stripped the password
+// hash) to any signed-in role, so a patrolman could list every other
+// patrolman's bank account number and pay rate. Only a manager, or the
+// account's own owner, gets those fields now; everyone else's view of
+// someone else's row has them removed entirely.
+const SENSITIVE_FIELDS = ["payRate", "bankName", "bankAccountName", "bsb", "bankAccountNumber", "documents"];
+function sanitizeForViewer(account, session) {
+  const safe = sanitize(account);
+  const isOwn = account.loginName === session.loginName && account.role === session.role;
+  if (!isOwn && session.role !== "manager") {
+    for (const f of SENSITIVE_FIELDS) delete safe[f];
+  }
+  return safe;
+}
+
 async function loadAccounts() {
   const raw = await kvGet(ACCOUNTS_KEY);
   return raw ? JSON.parse(raw) : [];
@@ -42,7 +58,7 @@ export default async function handler(req, res) {
         );
         await saveAccounts(accounts);
       }
-      return res.status(200).json({ accounts: accounts.map(sanitize) });
+      return res.status(200).json({ accounts: accounts.map((a) => sanitizeForViewer(a, session)) });
     } catch (err) {
       console.error("accounts GET failed:", err);
       return res.status(500).json({ error: String(err?.message || err) });
@@ -164,6 +180,45 @@ export default async function handler(req, res) {
         return res.status(200).json({ ok: true, updated: updates.length, created: creates.length });
       } catch (err) {
         console.error("accounts bulk PATCH failed:", err);
+        return res.status(500).json({ error: String(err?.message || err) });
+      }
+    }
+
+    if (action === "selfUpdate") {
+      // A patrolman/provider managing their own profile — contact info,
+      // bank details, security licence number, and compliance documents.
+      // Scoped to the caller's own row by session identity, never by a
+      // loginName/role the client sends, and deliberately excludes
+      // payRate/active/run/displayName/shift — those stay Dan-only via
+      // the default path below.
+      const session = await requireSession(req, res);
+      if (!session) return;
+      const { patch } = req.body || {};
+      if (!patch || typeof patch !== "object") {
+        return res.status(400).json({ error: "patch is required." });
+      }
+      const allowed = ["contactNumber", "bankName", "bankAccountName", "bsb", "bankAccountNumber", "securityLicenceNumber", "documents"];
+      const safePatch = {};
+      for (const k of allowed) if (k in patch) safePatch[k] = patch[k];
+      if ("documents" in safePatch) {
+        if (!Array.isArray(safePatch.documents)) return res.status(400).json({ error: "documents must be an array." });
+        safePatch.documents = safePatch.documents.slice(0, 50).map((d) => ({
+          id: String(d?.id || "").slice(0, 80),
+          type: String(d?.type || "").slice(0, 60),
+          label: String(d?.label || "").slice(0, 120),
+          path: String(d?.path || "").slice(0, 2000),
+          uploadedAt: String(d?.uploadedAt || ""),
+        }));
+      }
+      try {
+        const accounts = await loadAccounts();
+        const idx = findIndex(accounts, session.loginName, session.role);
+        if (idx === -1) return res.status(404).json({ error: "Account not found." });
+        accounts[idx] = { ...accounts[idx], ...safePatch };
+        await saveAccounts(accounts);
+        return res.status(200).json({ account: sanitize(accounts[idx]) });
+      } catch (err) {
+        console.error("accounts selfUpdate PATCH failed:", err);
         return res.status(500).json({ error: String(err?.message || err) });
       }
     }
