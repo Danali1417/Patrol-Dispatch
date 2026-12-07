@@ -26,6 +26,10 @@ import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPho
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
 import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from "./incidentReports.js";
 import { fetchTimesheetSummary } from "./timesheets.js";
+import {
+  fetchMyShifts, respondToShift, clockShift, suggestTimesheet,
+  fetchAllShifts, createShift, cancelShift, editShift, reviewTimesheet,
+} from "./patrolShifts.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -5936,6 +5940,7 @@ function StandDownNotices({ jobs, session, persist }) {
 function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
+  const [subTab, setSubTab] = useState("jobs");
   // Excludes "scheduled" jobs — they're assigned already (Control Room
   // picks the patrolman up front), but shouldn't appear here, beep, or
   // bank a push notification until promote-scheduled-jobs.js's cron pops
@@ -5958,19 +5963,39 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
       )}
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-        <SectionTitle icon={ShieldAlert} title={`My jobs — ${todaysRun}`} />
-        <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
-          <AlertTriangle size={14} /> Report incident
-        </button>
+      <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+        {[["jobs", "My Jobs"], ["schedule", "My Schedule"]].map(([id, label]) => (
+          <button
+            key={id}
+            onClick={() => setSubTab(id)}
+            style={{
+              padding: "7px 14px", borderRadius: 999, border: `1px solid ${subTab === id ? "var(--navy)" : "var(--border)"}`,
+              background: subTab === id ? "var(--navy)" : "var(--panel)", color: subTab === id ? "#fff" : "var(--text)",
+              fontSize: 12.5, fontWeight: 600, cursor: "pointer",
+            }}
+          >
+            {label}
+          </button>
+        ))}
       </div>
-      {mine.length === 0 ? (
-        <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 520 }}>
-          {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={roster} />)}
-        </div>
+      {subTab === "jobs" && (
+        <>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <SectionTitle icon={ShieldAlert} title={`My jobs — ${todaysRun}`} />
+            <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
+              <AlertTriangle size={14} /> Report incident
+            </button>
+          </div>
+          {mine.length === 0 ? (
+            <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 520 }}>
+              {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={roster} />)}
+            </div>
+          )}
+        </>
       )}
+      {subTab === "schedule" && <PatrolShiftsView />}
       {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
     </div>
   );
@@ -6126,6 +6151,184 @@ function IncidentReportModal({ session, onClose }) {
             </button>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+// A patrolman's own rostered shifts at Permanent Patrol Sites — confirm,
+// clock in/out (GPS-validated against the site's geofence server-side —
+// see api/patrol-shifts.js), and suggest a correction afterward if the
+// clocked times are wrong. Separate from "My Jobs" (alarm-response
+// dispatch) — a shift is a different, parallel concept.
+function PatrolShiftsView() {
+  const [shifts, setShifts] = useState(null);
+  const [error, setError] = useState("");
+
+  async function load() {
+    try { setShifts(await fetchMyShifts()); setError(""); } catch (e) { setError(e.message || "Couldn't load your schedule."); }
+  }
+  useEffect(() => { load(); }, []);
+
+  function onChanged(updated) {
+    setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  }
+
+  if (shifts === null) return <Empty text={error || "Loading your schedule…"} />;
+
+  const sorted = [...shifts].sort((a, b) => new Date(`${a.date}T${a.startTime}`) - new Date(`${b.date}T${b.startTime}`));
+
+  return (
+    <div>
+      {sorted.length === 0 ? (
+        <Empty text="No shifts rostered for you yet." />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
+          {sorted.map((s) => <PatrolShiftCard key={s.id} shift={s} onChanged={onChanged} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PatrolShiftCard({ shift, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [showClockOutNote, setShowClockOutNote] = useState(false);
+  const [clockOutNote, setClockOutNote] = useState("");
+  const [showCorrection, setShowCorrection] = useState(false);
+  const showToast = useToast();
+
+  const startMs = new Date(`${shift.date}T${shift.startTime}:00`).getTime();
+  const endMs = new Date(`${shift.date}T${shift.endTime}:00`).getTime();
+  const now = Date.now();
+  const isPast = now > endMs;
+  const clockableWindowOpen = now >= startMs - 15 * 60000;
+  const onShift = shift.attendance?.clockInAt && !shift.attendance?.clockOutAt;
+  const done = !!shift.attendance?.clockOutAt;
+  const declined = shift.confirmation === "declined";
+
+  async function respond(answer) {
+    setBusy(true); setError("");
+    try {
+      const result = await respondToShift(shift.id, answer);
+      onChanged(result.shift);
+    } catch (e) { setError(e.message || "Couldn't respond."); }
+    setBusy(false);
+  }
+
+  async function doClockIn() {
+    setBusy(true); setError("");
+    try {
+      const location = await getCurrentLocation();
+      const result = await clockShift({ shiftId: shift.id, kind: "in", lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy });
+      if (!result.ok) setError(result.error);
+      else { onChanged(result.shift); showToast("Clocked in."); }
+    } catch (e) { setError(e.message || "Couldn't clock in."); }
+    setBusy(false);
+  }
+
+  async function doClockOut() {
+    setBusy(true); setError("");
+    try {
+      const location = await getCurrentLocation();
+      const result = await clockShift({ shiftId: shift.id, kind: "out", lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy, note: clockOutNote });
+      if (!result.ok) {
+        setError(result.error);
+        if (result.error?.includes("needs a reason")) setShowClockOutNote(true);
+      } else {
+        onChanged(result.shift); showToast("Clocked out."); setShowClockOutNote(false); setClockOutNote("");
+      }
+    } catch (e) { setError(e.message || "Couldn't clock out."); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+      <div style={{ fontSize: 13.5, fontWeight: 700 }}>{shift.siteName}</div>
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 2 }}>
+        {new Date(`${shift.date}T00:00:00`).toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" })} · {shift.startTime}–{shift.endTime}
+      </div>
+
+      {declined && <div style={{ fontSize: 12, color: "var(--text-dim)", marginTop: 8 }}>You declined this shift.</div>}
+
+      {!declined && shift.confirmation === "pending" && !isPast && (
+        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+          <button disabled={busy} onClick={() => respond("confirmed")} style={primaryBtn}>Confirm</button>
+          <button disabled={busy} onClick={() => respond("declined")} style={secondaryBtn}>Can't make it</button>
+        </div>
+      )}
+
+      {!declined && shift.confirmation !== "pending" && !done && (
+        <div style={{ marginTop: 10 }}>
+          {onShift ? (
+            <>
+              <div style={{ fontSize: 12, color: "var(--ok)", fontWeight: 600, marginBottom: 8 }}>On duty since {fmtTime(shift.attendance.clockInAt)}</div>
+              {showClockOutNote && (
+                <input value={clockOutNote} onChange={(e) => setClockOutNote(e.target.value)} placeholder="Reason for clocking out early" style={{ ...selectStyle, marginBottom: 8 }} />
+              )}
+              <button disabled={busy} onClick={doClockOut} style={{ ...primaryBtn, background: "var(--breach)" }}>{busy ? "…" : "Clock out"}</button>
+            </>
+          ) : clockableWindowOpen && !isPast ? (
+            <button disabled={busy} onClick={doClockIn} style={primaryBtn}>{busy ? "…" : "Clock in"}</button>
+          ) : !isPast ? (
+            <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Clock-in opens 15 minutes before the shift starts.</div>
+          ) : (
+            <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>This shift has ended — you didn't clock in.</div>
+          )}
+        </div>
+      )}
+
+      {done && (
+        <div style={{ marginTop: 10, fontSize: 12 }}>
+          <div>Clocked {fmtTime(shift.attendance.clockInAt)} – {fmtTime(shift.attendance.clockOutAt)}</div>
+          {shift.timesheet?.status === "approved" && <div style={{ color: "var(--ok)", marginTop: 4 }}>Approved: {fmtTime(shift.timesheet.approvedStart)} – {fmtTime(shift.timesheet.approvedEnd)}</div>}
+          {shift.timesheet?.status === "rejected" && <div style={{ color: "var(--breach)", marginTop: 4 }}>Rejected{shift.timesheet.rejectReason ? `: ${shift.timesheet.rejectReason}` : ""}</div>}
+          {shift.timesheet?.status !== "approved" && !showCorrection && (
+            <button onClick={() => setShowCorrection(true)} style={{ ...secondaryBtn, marginTop: 8, padding: "5px 10px", fontSize: 11.5 }}>Suggest a correction</button>
+          )}
+          {showCorrection && <ShiftCorrectionForm shift={shift} onDone={(updated) => { onChanged(updated); setShowCorrection(false); }} onCancel={() => setShowCorrection(false)} />}
+        </div>
+      )}
+
+      {error && <div style={{ color: "var(--breach)", fontSize: 11.5, marginTop: 8 }}>{error}</div>}
+    </div>
+  );
+}
+
+function ShiftCorrectionForm({ shift, onDone, onCancel }) {
+  const [start, setStart] = useState(toLocalInputValue(shift.attendance?.clockInAt || `${shift.date}T${shift.startTime}:00`));
+  const [end, setEnd] = useState(toLocalInputValue(shift.attendance?.clockOutAt || `${shift.date}T${shift.endTime}:00`));
+  const [breakMinutes, setBreakMinutes] = useState(shift.timesheet?.guardBreakMinutes ?? "");
+  const [note, setNote] = useState(shift.timesheet?.guardNote || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit() {
+    if (!note.trim()) { setError("A note explaining the correction is required."); return; }
+    setBusy(true); setError("");
+    try {
+      const result = await suggestTimesheet({
+        shiftId: shift.id, start: fromLocalInputValue(start), end: fromLocalInputValue(end),
+        breakMinutes: breakMinutes === "" ? null : Number(breakMinutes), note,
+      });
+      onDone(result.shift);
+    } catch (e) { setError(e.message || "Couldn't submit."); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ marginTop: 8, padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+        <input type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+        <input type="datetime-local" value={end} onChange={(e) => setEnd(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+      </div>
+      <input type="number" min={0} value={breakMinutes} onChange={(e) => setBreakMinutes(e.target.value)} placeholder="Break (minutes)" style={{ ...selectStyle, fontSize: 12, marginBottom: 8 }} />
+      <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why does this need correcting?" style={{ ...selectStyle, fontSize: 12, marginBottom: 8 }} />
+      {error && <div style={{ color: "var(--breach)", fontSize: 11, marginBottom: 8 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button onClick={onCancel} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }}>Cancel</button>
+        <button disabled={busy} onClick={submit} style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }}>{busy ? "Submitting…" : "Submit"}</button>
       </div>
     </div>
   );
@@ -6609,6 +6812,7 @@ function DetailRow({ icon: Icon, label, value }) {
 function ProviderView({ session, jobs, persist, now }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
+  const [subTab, setSubTab] = useState("jobs");
   const mine = jobs.filter((j) => j.assigneeId === session.id && j.status !== "scheduled").sort((a, b) => new Date(b.dispatchTime) - new Date(a.dispatchTime));
   const selected = mine.find((j) => j.id === selectedId);
 
@@ -6620,19 +6824,39 @@ function ProviderView({ session, jobs, persist, now }) {
     <div style={{ padding: 20 }}>
       <StandDownNotices jobs={jobs} session={session} persist={persist} />
       <JobAlertsBanner />
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-        <SectionTitle icon={Truck} title="My jobs" />
-        <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
-          <AlertTriangle size={14} /> Report incident
-        </button>
+      <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+        {[["jobs", "My Jobs"], ["schedule", "My Schedule"]].map(([id, label]) => (
+          <button
+            key={id}
+            onClick={() => setSubTab(id)}
+            style={{
+              padding: "7px 14px", borderRadius: 999, border: `1px solid ${subTab === id ? "var(--navy)" : "var(--border)"}`,
+              background: subTab === id ? "var(--navy)" : "var(--panel)", color: subTab === id ? "#fff" : "var(--text)",
+              fontSize: 12.5, fontWeight: 600, cursor: "pointer",
+            }}
+          >
+            {label}
+          </button>
+        ))}
       </div>
-      {mine.length === 0 ? (
-        <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 520 }}>
-          {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={[]} hideMonitoring />)}
-        </div>
+      {subTab === "jobs" && (
+        <>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <SectionTitle icon={Truck} title="My jobs" />
+            <button onClick={() => setShowIncidentForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)66" }}>
+              <AlertTriangle size={14} /> Report incident
+            </button>
+          </div>
+          {mine.length === 0 ? (
+            <Empty text="No jobs dispatched to you yet. New jobs will alert this device the moment control room sends one." />
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 520 }}>
+              {mine.map((j) => <JobCard key={j.id} job={j} now={now} onClick={() => setSelectedId(j.id)} roster={[]} hideMonitoring />)}
+            </div>
+          )}
+        </>
       )}
+      {subTab === "schedule" && <PatrolShiftsView />}
       {showIncidentForm && <IncidentReportModal session={session} onClose={() => setShowIncidentForm(false)} />}
     </div>
   );
@@ -6923,6 +7147,7 @@ const CONTROL_ROOM_NAV = [
   { id: "sites", label: "Permanent Patrol Sites", icon: MapPin },
   { id: "reports", label: "Reports", icon: BarChart3 },
   { id: "incident", label: "Incident", icon: AlertTriangle },
+  { id: "timesheets", label: "Timesheets", icon: CalendarDays },
   { id: "paysheets", label: "Pay Sheets", icon: CreditCard },
   { id: "staff", label: "Staff", icon: Users },
 ];
@@ -7067,6 +7292,9 @@ function ControlRoomShell(props) {
               permanentPatrolSites={permanentPatrolSites}
             />
           )}
+          {tab === "timesheets" && (
+            <ControlRoomTimesheets permanentPatrolSites={permanentPatrolSites} accounts={accounts} />
+          )}
           {tab === "paysheets" && (
             <ControlRoomPaySheets
               accounts={accounts} setAccounts={setAccounts}
@@ -7089,6 +7317,260 @@ function ControlRoomShell(props) {
 // Fortnightly pay periods anchored to an arbitrary fixed Monday — not
 // configurable, since nothing asked for a specific alignment; Prev/Next
 // navigation is all that's needed to reach any period.
+// Dan-only — create rostered shifts at Permanent Patrol Sites and review
+// the resulting timesheets (rostered vs. clocked vs. patrolman-suggested
+// times), modeled on Guard Platform's own three-way split. See
+// api/patrol-shifts.js for the real mechanics (geofence-validated
+// clock-in, audit trail of every attempt).
+function ControlRoomTimesheets({ permanentPatrolSites, accounts }) {
+  const [shifts, setShifts] = useState(null);
+  const [error, setError] = useState("");
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const todayIso = isoDateOnly(new Date().toISOString());
+  const [filterFrom, setFilterFrom] = useState(todayIso);
+  const [filterTo, setFilterTo] = useState(isoDateOnly(new Date(Date.now() + 7 * 86400000).toISOString()));
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+
+  async function load() {
+    try { setShifts(await fetchAllShifts()); setError(""); } catch (e) { setError(e.message || "Couldn't load shifts."); }
+  }
+  useEffect(() => { load(); }, []);
+
+  const patrolmen = accounts.filter((a) => a.role === "patrolman" || a.role === "provider");
+
+  function onChanged(updated) {
+    setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  }
+  function handleCancel(s) {
+    showConfirm(`Cancel this shift for ${s.patrolmanName}?`, async () => {
+      try {
+        await cancelShift(s.id);
+        setShifts((prev) => prev.map((x) => (x.id === s.id ? { ...x, status: "cancelled" } : x)));
+        showToast("Shift cancelled.");
+      } catch (e) { showToast(e.message || "Couldn't cancel.", "error"); }
+    });
+  }
+
+  const filtered = (shifts || [])
+    .filter((s) => s.status !== "cancelled" && (!filterFrom || s.date >= filterFrom) && (!filterTo || s.date <= filterTo))
+    .sort((a, b) => new Date(`${a.date}T${a.startTime}`) - new Date(`${b.date}T${b.startTime}`));
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
+        <SectionTitle icon={CalendarDays} title="Timesheets" small />
+        {!showCreateForm && <button style={primaryBtn} onClick={() => setShowCreateForm(true)}>+ Create shift</button>}
+      </div>
+
+      {showCreateForm && (
+        <CreateShiftForm
+          sites={permanentPatrolSites} patrolmen={patrolmen}
+          onCreated={(s) => { setShifts((prev) => [...(prev || []), s]); setShowCreateForm(false); }}
+          onCancel={() => setShowCreateForm(false)}
+        />
+      )}
+
+      <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
+        <Field label="From" style={{ marginBottom: 0 }}><input type="date" value={filterFrom} onChange={(e) => setFilterFrom(e.target.value)} style={selectStyle} /></Field>
+        <Field label="To" style={{ marginBottom: 0 }}><input type="date" value={filterTo} onChange={(e) => setFilterTo(e.target.value)} style={selectStyle} /></Field>
+      </div>
+
+      {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+      {shifts === null ? (
+        <Empty text="Loading…" />
+      ) : filtered.length === 0 ? (
+        <Empty text="No shifts in this range." />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {filtered.map((s) => <ShiftReviewRow key={s.id} shift={s} onChanged={onChanged} onCancel={() => handleCancel(s)} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CreateShiftForm({ sites, patrolmen, onCreated, onCancel }) {
+  const [siteId, setSiteId] = useState(sites[0]?.id || "");
+  const [loginName, setLoginName] = useState(patrolmen[0]?.loginName || "");
+  const [date, setDate] = useState(isoDateOnly(new Date().toISOString()));
+  const [startTime, setStartTime] = useState("18:00");
+  const [endTime, setEndTime] = useState("06:00");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const showToast = useToast();
+
+  async function submit() {
+    if (!siteId || !loginName || !date || !startTime || !endTime) { setError("All fields are required."); return; }
+    setBusy(true); setError("");
+    try {
+      const site = sites.find((s) => s.id === siteId);
+      const patrolman = patrolmen.find((p) => p.loginName === loginName);
+      const shift = await createShift({
+        permanentPatrolSiteId: siteId, siteName: site?.name || "", patrolmanLoginName: loginName,
+        patrolmanName: patrolman?.displayName || loginName, date, startTime, endTime,
+      });
+      onCreated(shift);
+      showToast("Shift created.");
+    } catch (e) { setError(e.message || "Couldn't create the shift."); }
+    setBusy(false);
+  }
+
+  if (sites.length === 0) {
+    return <div style={{ padding: 14, borderRadius: 8, border: "1px dashed var(--border)", color: "var(--text-dim)", fontSize: 12.5, marginBottom: 16 }}>No Permanent Patrol Sites yet — add one first, under Permanent Patrol Sites.</div>;
+  }
+  if (patrolmen.length === 0) {
+    return <div style={{ padding: 14, borderRadius: 8, border: "1px dashed var(--border)", color: "var(--text-dim)", fontSize: 12.5, marginBottom: 16 }}>No patrolman/provider logins yet.</div>;
+  }
+
+  return (
+    <div style={{ padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel-alt)", marginBottom: 16, maxWidth: 620 }}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
+        <Field label="Site" style={{ flex: 1 }}>
+          <select value={siteId} onChange={(e) => setSiteId(e.target.value)} style={selectStyle}>
+            {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Patrolman" style={{ flex: 1 }}>
+          <select value={loginName} onChange={(e) => setLoginName(e.target.value)} style={selectStyle}>
+            {patrolmen.map((p) => <option key={p.loginName} value={p.loginName}>{p.displayName || p.loginName}</option>)}
+          </select>
+        </Field>
+      </div>
+      <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
+        <Field label="Date" style={{ flex: 1 }}><input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={selectStyle} /></Field>
+        <Field label="Start" style={{ flex: 1 }}><Time24Input value={startTime} onChange={(e) => setStartTime(e.target.value)} style={selectStyle} /></Field>
+        <Field label="End" style={{ flex: 1 }}><Time24Input value={endTime} onChange={(e) => setEndTime(e.target.value)} style={selectStyle} /></Field>
+      </div>
+      {error && <div style={{ color: "var(--breach)", fontSize: 12, marginBottom: 10 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 8 }}>
+        <button style={secondaryBtn} onClick={onCancel}>Cancel</button>
+        <button style={primaryBtn} disabled={busy} onClick={submit}>{busy ? "Creating…" : "Create shift"}</button>
+      </div>
+    </div>
+  );
+}
+
+const TIMESHEET_STATUS_META = {
+  open: { label: "Awaiting review", color: "var(--warn)" },
+  approved: { label: "Approved", color: "var(--ok)" },
+  rejected: { label: "Rejected", color: "var(--breach)" },
+};
+
+function ShiftReviewRow({ shift, onChanged, onCancel }) {
+  const [showApprove, setShowApprove] = useState(false);
+  const [approveStart, setApproveStart] = useState("");
+  const [approveEnd, setApproveEnd] = useState("");
+  const [approveBreak, setApproveBreak] = useState(0);
+  const [showReject, setShowReject] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const showToast = useToast();
+
+  const ts = shift.timesheet || {};
+  const rosteredStart = `${shift.date}T${shift.startTime}:00`;
+  const rosteredEnd = `${shift.date}T${shift.endTime}:00`;
+  const statusMeta = TIMESHEET_STATUS_META[ts.status || "open"];
+  const failedAttempts = (shift.clockAttempts || []).filter((a) => a.result !== "ok");
+
+  function openApprove(prefillStart, prefillEnd) {
+    setApproveStart(toLocalInputValue(prefillStart));
+    setApproveEnd(toLocalInputValue(prefillEnd));
+    setApproveBreak(ts.guardBreakMinutes || 0);
+    setShowReject(false);
+    setShowApprove(true);
+  }
+  async function doApprove() {
+    setBusy(true);
+    try {
+      const updated = await reviewTimesheet({ shiftId: shift.id, action: "approve", start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: approveBreak });
+      onChanged(updated); setShowApprove(false); showToast("Approved.");
+    } catch (e) { showToast(e.message || "Couldn't approve.", "error"); }
+    setBusy(false);
+  }
+  async function doReject() {
+    setBusy(true);
+    try {
+      const updated = await reviewTimesheet({ shiftId: shift.id, action: "reject", reason: rejectReason });
+      onChanged(updated); setShowReject(false); showToast("Rejected.");
+    } catch (e) { showToast(e.message || "Couldn't reject.", "error"); }
+    setBusy(false);
+  }
+  async function doUnapprove() {
+    setBusy(true);
+    try {
+      const updated = await reviewTimesheet({ shiftId: shift.id, action: "unapprove" });
+      onChanged(updated); showToast("Reopened for review.");
+    } catch (e) { showToast(e.message || "Couldn't reopen.", "error"); }
+    setBusy(false);
+  }
+
+  return (
+    <div style={{ padding: "12px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 180 }}>
+          <div style={{ fontWeight: 700, fontSize: 13 }}>{shift.patrolmanName} · {shift.siteName}</div>
+          <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{shift.date} · Rostered {shift.startTime}–{shift.endTime} · {shift.confirmation}</div>
+        </div>
+        <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: statusMeta.color, border: `1px solid ${statusMeta.color}55`, background: `${statusMeta.color}18`, padding: "3px 8px", borderRadius: 20, flexShrink: 0 }}>{statusMeta.label}</span>
+        {!shift.attendance?.clockInAt && <button onClick={onCancel} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }}>Cancel shift</button>}
+      </div>
+
+      <div style={{ marginTop: 10, fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+        {shift.attendance?.clockInAt ? (
+          <div>
+            Clocked: {fmtDateTime(shift.attendance.clockInAt)} – {shift.attendance.clockOutAt ? fmtDateTime(shift.attendance.clockOutAt) : "still on shift"}
+            {shift.attendance.clockOutOffSite && <span style={{ color: "var(--warn)" }}> · clocked out {shift.attendance.clockOutDistanceM}m from site</span>}
+          </div>
+        ) : (
+          <div style={{ color: "var(--text-dim)" }}>Not clocked in yet.</div>
+        )}
+        {ts.guardStart && <div>Patrolman suggested: {fmtDateTime(ts.guardStart)} – {fmtDateTime(ts.guardEnd)} — "{ts.guardNote}"</div>}
+        {ts.status === "approved" && <div style={{ color: "var(--ok)" }}>Approved: {fmtDateTime(ts.approvedStart)} – {fmtDateTime(ts.approvedEnd)} by {ts.approvedBy}</div>}
+        {ts.status === "rejected" && <div style={{ color: "var(--breach)" }}>Rejected by {ts.approvedBy}{ts.rejectReason ? ` — ${ts.rejectReason}` : ""}</div>}
+        {failedAttempts.length > 0 && <div style={{ color: "var(--warn)" }}>Failed clock attempts: {failedAttempts.map((a) => a.result).join("; ")}</div>}
+      </div>
+
+      {ts.status !== "approved" && (
+        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+          <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(rosteredStart, rosteredEnd)}>Use rostered</button>
+          {shift.attendance?.clockInAt && (
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(shift.attendance.clockInAt, shift.attendance.clockOutAt || rosteredEnd)}>Use clocked</button>
+          )}
+          {ts.guardStart && <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(ts.guardStart, ts.guardEnd)}>Use suggested</button>}
+          <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }} onClick={() => { setShowApprove(false); setShowReject((v) => !v); }}>Reject</button>
+        </div>
+      )}
+      {ts.status === "approved" && (
+        <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, marginTop: 10 }} disabled={busy} onClick={doUnapprove}>Reopen</button>
+      )}
+
+      {showApprove && (
+        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+            <input type="datetime-local" value={approveStart} onChange={(e) => setApproveStart(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            <input type="datetime-local" value={approveEnd} onChange={(e) => setApproveEnd(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            <input type="number" min={0} value={approveBreak} onChange={(e) => setApproveBreak(Number(e.target.value))} placeholder="Break (min)" style={{ ...selectStyle, fontSize: 12, width: 110 }} />
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowApprove(false)}>Cancel</button>
+            <button style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }} disabled={busy} onClick={doApprove}>{busy ? "Saving…" : "Confirm approve"}</button>
+          </div>
+        </div>
+      )}
+      {showReject && (
+        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--breach)", background: "#FEF2F2" }}>
+          <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="Reason (optional)" style={{ ...selectStyle, fontSize: 12, marginBottom: 8 }} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowReject(false)}>Cancel</button>
+            <button style={{ ...primaryBtn, background: "var(--breach)", padding: "5px 10px", fontSize: 11.5 }} disabled={busy} onClick={doReject}>{busy ? "Saving…" : "Confirm reject"}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const PAY_FORTNIGHT_EPOCH = new Date(2024, 0, 1).getTime(); // 2024-01-01, a Monday
 const MS_PER_DAY = 86400000;
 function fortnightBounds(offset) {
@@ -7114,6 +7596,7 @@ function makePayAdjustmentId() {
 function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus }) {
   const [offset, setOffset] = useState(0);
   const [summary, setSummary] = useState(null);
+  const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
   const [expandedLoginName, setExpandedLoginName] = useState(null);
   const showToast = useToast();
@@ -7132,14 +7615,31 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
     return () => { cancelled = true; };
   }, [periodStart, periodEnd]);
 
+  // Approved rostered-shift hours count toward pay too, alongside
+  // job-attendance hours — a patrolman can have both in the same period
+  // (an alarm-response shift one night, a rostered site shift another).
+  useEffect(() => {
+    let cancelled = false;
+    fetchAllShifts().then((data) => { if (!cancelled) setShifts(data); }).catch(() => { if (!cancelled) setShifts([]); });
+    return () => { cancelled = true; };
+  }, []);
+
   const patrolmen = accounts.filter((a) => a.role === "patrolman");
   const byLogin = {};
   (summary || []).forEach((p) => { byLogin[p.loginName] = p; });
   const periodAdjustments = payAdjustments.filter((a) => a.date >= periodStart && a.date <= periodEnd);
+  const approvedShiftsInPeriod = (shifts || []).filter((s) => s.timesheet?.status === "approved" && s.date >= periodStart && s.date <= periodEnd);
 
   const rows = patrolmen.map((p) => {
     const hoursData = byLogin[p.loginName];
-    const hours = hoursData?.hours || 0;
+    const jobHours = hoursData?.hours || 0;
+    const patrolmanShifts = approvedShiftsInPeriod.filter((s) => s.patrolmanLoginName === p.loginName);
+    const shiftHours = patrolmanShifts.reduce((sum, s) => {
+      const ts = s.timesheet;
+      const ms = new Date(ts.approvedEnd).getTime() - new Date(ts.approvedStart).getTime() - (ts.approvedBreakMinutes || 0) * 60000;
+      return sum + Math.max(0, ms) / 3600000;
+    }, 0);
+    const hours = Math.round((jobHours + shiftHours) * 100) / 100;
     const rate = p.payRate != null && p.payRate !== "" ? Number(p.payRate) : null;
     const payAmount = rate != null ? Math.round(hours * rate * 100) / 100 : null;
     const adjustmentsForP = periodAdjustments.filter((a) => a.patrolmanLoginName === p.loginName);
@@ -7147,7 +7647,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
     const finalPay = payAmount != null ? Math.round((payAmount + netAdjustments) * 100) / 100 : null;
     const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
     const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
-    return { account: p, hours, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+    return { account: p, hours, jobHours, shiftHours, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
   });
 
   async function togglePaid(row) {
@@ -7187,7 +7687,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
       </div>
 
       <div style={{ padding: "10px 14px", borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)", fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
-        Hours are calculated automatically from each patrolman's real onsite/offsite times on dispatched jobs within this period — nothing to type in. Set a patrolman's pay rate and bank details from Staff, the bank icon next to their login.
+        Hours combine real onsite/offsite times on dispatched jobs with approved clock-in/out hours from rostered shifts (Timesheets tab) within this period — nothing to type in. Set a patrolman's pay rate and bank details from Staff, the bank icon next to their login.
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -7203,7 +7703,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                   <div style={{ flex: 1, minWidth: 160 }}>
                     <div style={{ fontSize: 13, fontWeight: 700 }}>{r.account.displayName || r.account.loginName}</div>
                     <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                      {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"} · {r.hours.toFixed(2)} hrs
+                      {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"}{r.shifts.length > 0 ? ` · ${r.shifts.length} shift${r.shifts.length === 1 ? "" : "s"}` : ""} · {r.hours.toFixed(2)} hrs
                       {!r.hasBankDetails && <span style={{ color: "var(--warn)" }}> · No bank details</span>}
                       {r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
                     </div>
@@ -7241,6 +7741,30 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                               <td style={{ textAlign: "right" }}>{j.hours.toFixed(2)}</td>
                             </tr>
                           ))}
+                        </tbody>
+                      </table>
+                    )}
+                    {r.shifts.length > 0 && (
+                      <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse", marginTop: 8 }}>
+                        <thead>
+                          <tr style={{ color: "var(--text-dim)", textAlign: "left" }}>
+                            <th style={{ padding: "3px 6px" }}>Shift</th><th>Site</th><th>Approved start</th><th>Approved end</th><th style={{ textAlign: "right" }}>Hours</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {r.shifts.map((s) => {
+                            const ts = s.timesheet;
+                            const ms = new Date(ts.approvedEnd).getTime() - new Date(ts.approvedStart).getTime() - (ts.approvedBreakMinutes || 0) * 60000;
+                            return (
+                              <tr key={s.id}>
+                                <td style={{ padding: "3px 6px" }}>{s.date}</td>
+                                <td>{s.siteName}</td>
+                                <td>{fmtDateTime(ts.approvedStart)}</td>
+                                <td>{fmtDateTime(ts.approvedEnd)}</td>
+                                <td style={{ textAlign: "right" }}>{(Math.max(0, ms) / 3600000).toFixed(2)}</td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     )}
