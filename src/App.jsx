@@ -5,7 +5,7 @@ import {
   ShieldAlert, ArrowLeft, Building2, Settings, Lock, Eye, EyeOff,
   Users, UserPlus, Power, Trash2, RotateCcw, Upload, Phone, CalendarDays, Ban,
   FileText, Download, Archive, Pencil, MessageSquare, Navigation, RefreshCw, Image as ImageIcon, CreditCard, LayoutDashboard, Truck,
-  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown, Landmark, Megaphone
+  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown, Landmark, Megaphone, DollarSign
 } from "lucide-react";
 import {
   STATUS_META, fmtTime, fmtDateTime, isoDateOnly, isoTimeOnly,
@@ -32,6 +32,7 @@ import {
 } from "./patrolShifts.js";
 import { fetchMyRuns, startRun, visitRunSite, finishRun, fetchTodaysRunLogs } from "./patrolRuns.js";
 import { fetchNotices, createNotice, updateNotice, removeNotice, noticeStatus } from "./controlRoomNotices.js";
+import { computeShiftPay, resolveRateRule } from "./payRateCalc.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -84,6 +85,12 @@ const ZONE_AREAS_KEY = "ops:zoneAreas";
 // instead of a drawn polygon. Read directly by api/patrol-runs.js to gate
 // starting/finishing a Run Sheet, not through this generic Dan-only path.
 const RUN_START_POINTS_KEY = "ops:runStartPoints";
+// Mirrors Guard Platform's rate_templates/rate_template_lines and
+// rate_rules — see api/_lib/payRates.js for how a template's lines are
+// applied and a rule resolved. Two separate keys, add/update/remove by
+// id, same shape as INCIDENT_TEMPLATES_KEY below.
+const PAY_RATE_TEMPLATES_KEY = "ops:payRateTemplates";
+const PAY_RATE_RULES_KEY = "ops:payRateRules";
 // The contracted, visited-on-a-recurring-basis sites — their own record
 // (customer, address, notes, region, geofence, patrol schedule), kept
 // entirely separate from `ops:sites` above, which is alarm-response/
@@ -251,6 +258,25 @@ function applyPermanentPatrolSitesOpLocal(current, op, payload) {
 // Same idea again, for Incident Templates — mirrors applyIncidentTemplatesOp
 // in api/kv.js.
 function applyIncidentTemplatesOpLocal(current, op, payload) {
+  switch (op) {
+    case "add": return [...current, payload.record];
+    case "update": return current.map((r) => (r.id === payload.id ? { ...payload.record, id: payload.id } : r));
+    case "remove": return current.filter((r) => r.id !== payload.id);
+    default: return current;
+  }
+}
+
+// Same idea again, for Pay Rate Templates and Rules — mirrors
+// applyPayRateTemplatesOp / applyPayRateRulesOp in api/kv.js.
+function applyPayRateTemplatesOpLocal(current, op, payload) {
+  switch (op) {
+    case "add": return [...current, payload.record];
+    case "update": return current.map((r) => (r.id === payload.id ? { ...payload.record, id: payload.id } : r));
+    case "remove": return current.filter((r) => r.id !== payload.id);
+    default: return current;
+  }
+}
+function applyPayRateRulesOpLocal(current, op, payload) {
   switch (op) {
     case "add": return [...current, payload.record];
     case "update": return current.map((r) => (r.id === payload.id ? { ...payload.record, id: payload.id } : r));
@@ -837,6 +863,8 @@ export default function SentrylinePrototype() {
   const [payAdjustments, setPayAdjustments] = useState([]);
   const [payPeriodStatus, setPayPeriodStatus] = useState([]);
   const [runStartPoints, setRunStartPoints] = useState([]);
+  const [payRateTemplates, setPayRateTemplates] = useState([]);
+  const [payRateRules, setPayRateRules] = useState([]);
   const [roster, setRoster] = useState([]);
   const [outcomePhrases, setOutcomePhrases] = useState([]);
   const [monitoringCompanies, setMonitoringCompanies] = useState([]);
@@ -1120,6 +1148,22 @@ export default function SentrylinePrototype() {
     })();
     (async () => {
       try {
+        const res = await window.storage.get(PAY_RATE_TEMPLATES_KEY);
+        setPayRateTemplates(res?.value ? JSON.parse(res.value) : []);
+      } catch (e) {
+        if (!isMissingKeyError(e)) console.error("Failed to load pay rate templates.", e);
+      }
+    })();
+    (async () => {
+      try {
+        const res = await window.storage.get(PAY_RATE_RULES_KEY);
+        setPayRateRules(res?.value ? JSON.parse(res.value) : []);
+      } catch (e) {
+        if (!isMissingKeyError(e)) console.error("Failed to load pay rate rules.", e);
+      }
+    })();
+    (async () => {
+      try {
         const res = await window.storage.get(INCIDENT_TEMPLATES_KEY);
         setIncidentTemplates(res?.value ? JSON.parse(res.value) : []);
       } catch (e) {
@@ -1395,6 +1439,32 @@ export default function SentrylinePrototype() {
     try {
       const res = await window.storage.applyOp(RUN_START_POINTS_KEY, op, payload);
       setRunStartPoints(JSON.parse(res.value));
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    }
+  }, []);
+
+  // Same op-based pattern as persistRunSheets above.
+  const persistPayRateTemplates = useCallback(async (op, payload) => {
+    setPayRateTemplates((prev) => applyPayRateTemplatesOpLocal(prev, op, payload));
+    try {
+      const res = await window.storage.applyOp(PAY_RATE_TEMPLATES_KEY, op, payload);
+      setPayRateTemplates(JSON.parse(res.value));
+      return true;
+    } catch (e) {
+      console.error(e);
+      return false;
+    }
+  }, []);
+
+  // Same op-based pattern as persistRunSheets above.
+  const persistPayRateRules = useCallback(async (op, payload) => {
+    setPayRateRules((prev) => applyPayRateRulesOpLocal(prev, op, payload));
+    try {
+      const res = await window.storage.applyOp(PAY_RATE_RULES_KEY, op, payload);
+      setPayRateRules(JSON.parse(res.value));
       return true;
     } catch (e) {
       console.error(e);
@@ -1696,7 +1766,7 @@ export default function SentrylinePrototype() {
           {!accountsLoaded || !sitesLoaded ? (
             <div style={{ padding: 40, color: "var(--text-dim)" }}>Loading dispatch board…</div>
           ) : session.role === "manager" ? (
-            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments} payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
+            <ManagerView session={session} accounts={accounts} setAccounts={setAccounts} zones={zones} persistZones={persistZones} sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets} zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites} runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints} payRateTemplates={payRateTemplates} persistPayRateTemplates={persistPayRateTemplates} payRateRules={payRateRules} persistPayRateRules={persistPayRateRules} incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates} publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks} payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments} payPeriodStatus={payPeriodStatus} persistPayPeriodStatus={persistPayPeriodStatus} roster={roster} persistRoster={persistRoster} outcomePhrases={outcomePhrases} persistOutcomePhrases={persistOutcomePhrases} monitoringCompanies={monitoringCompanies} persistMonitoringCompanies={persistMonitoringCompanies} bureaus={bureaus} persistBureaus={persistBureaus} responseRate={responseRate} persistResponseRate={persistResponseRate} bureauRates={bureauRates} persistBureauRates={persistBureauRates} monitoringRates={monitoringRates} persistMonitoringRates={persistMonitoringRates} publicHolidays={publicHolidays} persistPublicHolidays={persistPublicHolidays} logoUrl={logoUrl} persistLogo={persistLogo} companyName={companyName} persistCompanyName={persistCompanyName} jobs={jobs} persistJobs={persistJobs} now={now} />
           ) : session.role === "operator" ? (
             <OperatorView session={session} jobs={jobs} accounts={accounts} sites={sites} persistSites={persistSites} zones={zones} roster={roster} persistRoster={persistRoster} persist={persistJobs} now={now} companyName={companyName} logoUrl={logoUrl} monitoringCompanies={monitoringCompanies} bureaus={bureaus} />
           ) : session.role === "provider" ? (
@@ -7593,7 +7663,7 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
    MANAGER VIEW — create & manage logins
 ---------------------------------------------------------------- */
 
-function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
+function ManagerView({ session, accounts, setAccounts, zones, persistZones, sites, persistSites, runSheets, persistRunSheets, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, payRateTemplates, persistPayRateTemplates, payRateRules, persistPayRateRules, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, roster, persistRoster, outcomePhrases, persistOutcomePhrases, monitoringCompanies, persistMonitoringCompanies, bureaus, persistBureaus, responseRate, persistResponseRate, bureauRates, persistBureauRates, monitoringRates, persistMonitoringRates, publicHolidays, persistPublicHolidays, logoUrl, persistLogo, companyName, persistCompanyName, jobs, persistJobs, now }) {
   const showConfirm = useConfirm();
   const showToast = useToast();
 
@@ -7621,6 +7691,8 @@ function ManagerView({ session, accounts, setAccounts, zones, persistZones, site
       sites={sites} persistSites={persistSites} runSheets={runSheets} persistRunSheets={persistRunSheets}
       zoneAreas={zoneAreas} persistZoneAreas={persistZoneAreas} permanentPatrolSites={permanentPatrolSites} persistPermanentPatrolSites={persistPermanentPatrolSites}
       runStartPoints={runStartPoints} persistRunStartPoints={persistRunStartPoints}
+      payRateTemplates={payRateTemplates} persistPayRateTemplates={persistPayRateTemplates}
+      payRateRules={payRateRules} persistPayRateRules={persistPayRateRules}
       incidentTemplates={incidentTemplates} persistIncidentTemplates={persistIncidentTemplates}
       publishedWeeks={publishedWeeks} persistPublishedWeeks={persistPublishedWeeks}
       payAdjustments={payAdjustments} persistPayAdjustments={persistPayAdjustments}
@@ -7654,6 +7726,7 @@ const CONTROL_ROOM_NAV = [
   { id: "reports", label: "Reports", icon: BarChart3 },
   { id: "incident", label: "Incident", icon: AlertTriangle },
   { id: "timesheets", label: "Timesheets", icon: CalendarDays },
+  { id: "payrates", label: "Pay Rates", icon: DollarSign },
   { id: "paysheets", label: "Pay Sheets", icon: CreditCard },
   { id: "staff", label: "Staff", icon: Users },
 ];
@@ -7704,7 +7777,7 @@ function ManagerClassicTools({ session, accounts, setAccounts, zones, persistZon
 // so nothing Dan could do before is unreachable now, it's just not the
 // default view any more.
 function ControlRoomShell(props) {
-  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
+  const { session, accounts, setAccounts, zones, sites, persistSites, roster, persistRoster, companyName, logoUrl, now, jobs, persistJobs, onResetJobs, zoneAreas, persistZoneAreas, permanentPatrolSites, persistPermanentPatrolSites, runStartPoints, persistRunStartPoints, payRateTemplates, persistPayRateTemplates, payRateRules, persistPayRateRules, incidentTemplates, persistIncidentTemplates, publishedWeeks, persistPublishedWeeks, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus, runSheets, persistRunSheets, publicHolidays, persistPublicHolidays, monitoringCompanies, bureaus, responseRate, bureauRates, monitoringRates } = props;
   const [tab, setTab] = useState("dashboard");
   const patrolmen = accounts.filter((a) => a.role === "patrolman");
   const providers = accounts.filter((a) => a.role === "provider");
@@ -7802,7 +7875,14 @@ function ControlRoomShell(props) {
             />
           )}
           {tab === "timesheets" && (
-            <ControlRoomTimesheets />
+            <ControlRoomTimesheets accounts={accounts} zones={zones} payRateTemplates={payRateTemplates} payRateRules={payRateRules} publicHolidays={publicHolidays} />
+          )}
+          {tab === "payrates" && (
+            <ControlRoomPayRates
+              accounts={accounts} zones={zones}
+              payRateTemplates={payRateTemplates} persistPayRateTemplates={persistPayRateTemplates}
+              payRateRules={payRateRules} persistPayRateRules={persistPayRateRules}
+            />
           )}
           {tab === "paysheets" && (
             <ControlRoomPaySheets
@@ -7831,12 +7911,256 @@ function ControlRoomShell(props) {
 // times), modeled on Guard Platform's own three-way split. See
 // api/patrol-shifts.js for the real mechanics (geofence-validated
 // clock-in, audit trail of every attempt).
-function ControlRoomTimesheets() {
+// Mirrors Guard Platform's rate_templates/rate_template_lines +
+// rate_rules split (see api/_lib/payRates.js for how a template's lines
+// are applied and a rule resolved): Templates define $/hour tiers by day
+// of week, time of day and public holidays; Rules assign a template to
+// a guard and/or a run.
+function ControlRoomPayRates({ accounts, zones, payRateTemplates, persistPayRateTemplates, payRateRules, persistPayRateRules }) {
+  const [subTab, setSubTab] = useState("templates");
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+        {[["templates", "Rate Templates"], ["rules", "Rate Rules"]].map(([id, label]) => (
+          <button
+            key={id} onClick={() => setSubTab(id)}
+            style={{ ...secondaryBtn, background: subTab === id ? "var(--navy)" : "var(--panel)", color: subTab === id ? "#fff" : "var(--text)", borderColor: subTab === id ? "var(--navy)" : "var(--border)" }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {subTab === "templates" && <PayRateTemplatesEditor payRateTemplates={payRateTemplates} persistPayRateTemplates={persistPayRateTemplates} />}
+      {subTab === "rules" && <PayRateRulesEditor accounts={accounts} zones={zones} payRateTemplates={payRateTemplates} payRateRules={payRateRules} persistPayRateRules={persistPayRateRules} />}
+    </div>
+  );
+}
+
+const PAY_RATE_WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function makeBlankPayRateLine() {
+  return { id: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, days: [1, 2, 3, 4, 5], holiday: false, startTime: "00:00", endTime: "00:00", rate: "" };
+}
+function makeBlankPayRateTemplate() {
+  return { id: `rate_${Date.now()}`, name: "", lines: [makeBlankPayRateLine()] };
+}
+
+function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState(null);
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+
+  function startNew() { setEditingId(null); setForm(makeBlankPayRateTemplate()); }
+  function startEdit(t) { setEditingId(t.id); setForm({ ...t, lines: t.lines.map((l) => ({ ...l })) }); }
+  function cancel() { setEditingId(null); setForm(null); }
+
+  async function save() {
+    if (!form.name.trim()) { showToast("Name is required.", "error"); return; }
+    if (form.lines.length === 0) { showToast("Add at least one rate line.", "error"); return; }
+    const record = { ...form, name: form.name.trim(), lines: form.lines.map((l) => ({ ...l, rate: Number(l.rate) || 0 })) };
+    const ok = editingId
+      ? await persistPayRateTemplates("update", { id: editingId, record })
+      : await persistPayRateTemplates("add", { record });
+    if (ok) { showToast(editingId ? "Template saved." : "Template created."); cancel(); }
+    else showToast("Couldn't save — try again.", "error");
+  }
+
+  function remove(t) {
+    showConfirm(`Delete rate template "${t.name}"? Any rate rule using it will stop resolving a rate.`, async () => {
+      const ok = await persistPayRateTemplates("remove", { id: t.id });
+      if (ok) showToast("Template deleted.");
+    });
+  }
+
+  function updateLine(idx, patch) {
+    setForm((f) => ({ ...f, lines: f.lines.map((l, i) => (i === idx ? { ...l, ...patch } : l)) }));
+  }
+  function addLine() { setForm((f) => ({ ...f, lines: [...f.lines, makeBlankPayRateLine()] })); }
+  function removeLine(idx) { setForm((f) => ({ ...f, lines: f.lines.filter((_, i) => i !== idx) })); }
+  function toggleDay(idx, d) {
+    setForm((f) => ({ ...f, lines: f.lines.map((l, i) => (i === idx ? { ...l, days: l.days.includes(d) ? l.days.filter((x) => x !== d) : [...l.days, d].sort() } : l)) }));
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+        <SectionTitle icon={DollarSign} title="Rate Templates" small />
+        {!form && <button style={primaryBtn} onClick={startNew}>+ New template</button>}
+      </div>
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 16, maxWidth: 720 }}>
+        A template is a set of $/hour rates by day of week, time of day, and public holidays — e.g. a weekday day rate, a weekday night differential, a weekend rate, and a public holiday rate. For a given moment, the most specific line wins: a holiday line (only on an actual public holiday) beats a day-of-week line, and a narrower time window beats an all-day one.
+      </div>
+
+      {form && (
+        <div style={{ padding: 16, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)", marginBottom: 20, maxWidth: 760 }}>
+          <Field label="Template name"><input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Standard" style={selectStyle} /></Field>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+            {form.lines.map((l, idx) => (
+              <div key={l.id} style={{ padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                    <input type="checkbox" checked={l.holiday} onChange={(e) => updateLine(idx, { holiday: e.target.checked })} /> Public holiday
+                  </label>
+                  {!l.holiday && (
+                    <div style={{ display: "flex", gap: 4 }}>
+                      {PAY_RATE_WEEKDAY_LABELS.map((lbl, d) => (
+                        <button
+                          key={d} onClick={() => toggleDay(idx, d)}
+                          style={{ width: 32, height: 26, borderRadius: 5, border: `1px solid ${l.days.includes(d) ? "var(--navy)" : "var(--border)"}`, background: l.days.includes(d) ? "var(--navy)" : "var(--panel)", color: l.days.includes(d) ? "#fff" : "var(--text)", fontSize: 10.5, cursor: "pointer" }}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <button onClick={() => removeLine(idx)} style={{ ...iconBtn, marginLeft: "auto" }} title="Remove line"><Trash2 size={13} color="var(--breach)" /></button>
+                </div>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5 }}>
+                    <input
+                      type="checkbox" checked={l.startTime === l.endTime}
+                      onChange={(e) => updateLine(idx, e.target.checked ? { startTime: "00:00", endTime: "00:00" } : { startTime: "00:00", endTime: "23:59" })}
+                    /> All day
+                  </label>
+                  {l.startTime !== l.endTime && (
+                    <>
+                      <Time24Input value={l.startTime} onChange={(e) => updateLine(idx, { startTime: e.target.value })} style={{ ...selectStyle, width: 80 }} />
+                      <span style={{ fontSize: 11.5 }}>to</span>
+                      <Time24Input value={l.endTime} onChange={(e) => updateLine(idx, { endTime: e.target.value })} style={{ ...selectStyle, width: 80 }} />
+                    </>
+                  )}
+                  <span style={{ fontSize: 11.5, marginLeft: "auto" }}>$</span>
+                  <input type="number" min={0} step={0.5} value={l.rate} onChange={(e) => updateLine(idx, { rate: e.target.value })} placeholder="rate" style={{ ...selectStyle, width: 90 }} />
+                  <span style={{ fontSize: 11.5, color: "var(--text-dim)" }}>/hour</span>
+                </div>
+              </div>
+            ))}
+          </div>
+          <button onClick={addLine} style={{ ...secondaryBtn, marginTop: 10 }}>+ Add rate line</button>
+          <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+            <button style={primaryBtn} onClick={save}>Save template</button>
+            <button style={secondaryBtn} onClick={cancel}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {payRateTemplates.map((t) => (
+          <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>{t.name}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{t.lines.length} rate line{t.lines.length === 1 ? "" : "s"}</div>
+            </div>
+            <button onClick={() => startEdit(t)} style={iconBtn}><Pencil size={13} /></button>
+            <button onClick={() => remove(t)} style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
+          </div>
+        ))}
+        {payRateTemplates.length === 0 && !form && <Empty text="No rate templates yet." />}
+      </div>
+    </div>
+  );
+}
+
+function makeBlankPayRateRule() {
+  return { id: `payrule_${Date.now()}`, templateId: "", staffLoginName: "", run: "", effectiveFrom: isoDateOnly(new Date().toISOString()) };
+}
+
+function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, persistPayRateRules }) {
+  const [form, setForm] = useState(null);
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+  const patrolmen = accounts.filter((a) => a.role === "patrolman" || a.role === "provider");
+  const templateById = new Map(payRateTemplates.map((t) => [t.id, t]));
+
+  function startNew() { setForm(makeBlankPayRateRule()); }
+  function cancel() { setForm(null); }
+
+  async function save() {
+    if (!form.templateId) { showToast("Choose a rate template.", "error"); return; }
+    const record = { ...form, staffLoginName: form.staffLoginName || null, run: form.run || null };
+    const ok = await persistPayRateRules("add", { record });
+    if (ok) { showToast("Rate rule added."); cancel(); }
+    else showToast("Couldn't save — try again.", "error");
+  }
+
+  function remove(r) {
+    showConfirm("Remove this pay rate rule?", async () => {
+      const ok = await persistPayRateRules("remove", { id: r.id });
+      if (ok) showToast("Rule removed.");
+    });
+  }
+
+  function describeScope(r) {
+    if (r.staffLoginName && r.run) return `${accounts.find((a) => a.loginName === r.staffLoginName)?.displayName || r.staffLoginName} at ${r.run}`;
+    if (r.run) return `Everyone at ${r.run}`;
+    if (r.staffLoginName) return accounts.find((a) => a.loginName === r.staffLoginName)?.displayName || r.staffLoginName;
+    return "Company default";
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+        <SectionTitle icon={DollarSign} title="Rate Rules" small />
+        {!form && <button style={primaryBtn} onClick={startNew} disabled={payRateTemplates.length === 0}>+ New rule</button>}
+      </div>
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 16, maxWidth: 720 }}>
+        Assign a rate template to everyone (company default), to everyone on one run, to one guard everywhere, or to one guard on one run. The most specific match wins: guard+run beats run, run beats guard, guard beats the company default.
+      </div>
+      {payRateTemplates.length === 0 && <div style={{ fontSize: 12.5, color: "var(--warn)", marginBottom: 14 }}>Add a Rate Template first.</div>}
+
+      {form && (
+        <div style={{ padding: 16, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)", marginBottom: 20, maxWidth: 620 }}>
+          <Field label="Rate template">
+            <select value={form.templateId} onChange={(e) => setForm((f) => ({ ...f, templateId: e.target.value }))} style={selectStyle}>
+              <option value="">Choose a template…</option>
+              {payRateTemplates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          </Field>
+          <div style={{ display: "flex", gap: 10 }}>
+            <Field label="Guard (optional)" style={{ flex: 1 }}>
+              <select value={form.staffLoginName} onChange={(e) => setForm((f) => ({ ...f, staffLoginName: e.target.value }))} style={selectStyle}>
+                <option value="">Everyone</option>
+                {patrolmen.map((p) => <option key={p.loginName} value={p.loginName}>{p.displayName}</option>)}
+              </select>
+            </Field>
+            <Field label="Run (optional)" style={{ flex: 1 }}>
+              <select value={form.run} onChange={(e) => setForm((f) => ({ ...f, run: e.target.value }))} style={selectStyle}>
+                <option value="">Every run</option>
+                {zones.map((z) => <option key={z} value={z}>{z}</option>)}
+              </select>
+            </Field>
+          </div>
+          <Field label="Effective from"><input type="date" value={form.effectiveFrom} onChange={(e) => setForm((f) => ({ ...f, effectiveFrom: e.target.value }))} style={selectStyle} /></Field>
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button style={primaryBtn} onClick={save}>Save rule</button>
+            <button style={secondaryBtn} onClick={cancel}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {payRateRules.map((r) => (
+          <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>{describeScope(r)}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{templateById.get(r.templateId)?.name || "(deleted template)"} · from {r.effectiveFrom}</div>
+            </div>
+            <button onClick={() => remove(r)} style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
+          </div>
+        ))}
+        {payRateRules.length === 0 && <Empty text="No rate rules yet — everyone resolves to no rate until you add at least a company default." />}
+      </div>
+    </div>
+  );
+}
+
+function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules, publicHolidays }) {
   const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
   const todayIso = isoDateOnly(new Date().toISOString());
   const [filterFrom, setFilterFrom] = useState(todayIso);
   const [filterTo, setFilterTo] = useState(isoDateOnly(new Date(Date.now() + 7 * 86400000).toISOString()));
+  const [filterRun, setFilterRun] = useState("");
 
   async function load() {
     try { setShifts(await fetchAllShifts()); setError(""); } catch (e) { setError(e.message || "Couldn't load shifts."); }
@@ -7847,20 +8171,36 @@ function ControlRoomTimesheets() {
     setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   }
 
+  const accountByLogin = new Map(accounts.map((a) => [a.loginName, a]));
+  const templateById = new Map(payRateTemplates.map((t) => [t.id, t]));
+
   const filtered = (shifts || [])
-    .filter((s) => (!filterFrom || s.date >= filterFrom) && (!filterTo || s.date <= filterTo))
+    .filter((s) => (!filterFrom || s.date >= filterFrom) && (!filterTo || s.date <= filterTo) && (!filterRun || s.region === filterRun))
     .sort((a, b) => new Date(`${a.date}T${a.startTime}`) - new Date(`${b.date}T${b.startTime}`));
+
+  const groups = [];
+  const groupByRun = new Map();
+  for (const s of filtered) {
+    if (!groupByRun.has(s.region)) { groupByRun.set(s.region, { run: s.region, shifts: [] }); groups.push(groupByRun.get(s.region)); }
+    groupByRun.get(s.region).shifts.push(s);
+  }
 
   return (
     <div>
       <SectionTitle icon={CalendarDays} title="Timesheets" small />
       <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14, maxWidth: 700 }}>
-        Every roster entry with a Clock-in start and end time set (Roster, or Schedule) shows up here automatically — nothing to create separately. Add or change those times from Roster if a shift is missing.
+        Every roster entry with a Clock-in start and end time set (Roster, or Schedule) shows up here automatically — nothing to create separately. Add or change those times from Roster if a shift is missing. Pay estimates use Pay Rates (Rate Templates + Rules) and freeze once a shift is approved.
       </div>
 
-      <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
         <Field label="From" style={{ marginBottom: 0 }}><input type="date" value={filterFrom} onChange={(e) => setFilterFrom(e.target.value)} style={selectStyle} /></Field>
         <Field label="To" style={{ marginBottom: 0 }}><input type="date" value={filterTo} onChange={(e) => setFilterTo(e.target.value)} style={selectStyle} /></Field>
+        <Field label="Run" style={{ marginBottom: 0 }}>
+          <select value={filterRun} onChange={(e) => setFilterRun(e.target.value)} style={selectStyle}>
+            <option value="">All runs</option>
+            {zones.map((z) => <option key={z} value={z}>{z}</option>)}
+          </select>
+        </Field>
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -7869,8 +8209,29 @@ function ControlRoomTimesheets() {
       ) : filtered.length === 0 ? (
         <Empty text="No rostered shifts with clock-in times set in this range." />
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {filtered.map((s) => <ShiftReviewRow key={s.id} shift={s} onChanged={onChanged} />)}
+        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          {groups.map((g) => {
+            const approvedCount = g.shifts.filter((s) => s.timesheet?.status === "approved").length;
+            const approvedHours = g.shifts.reduce((sum, s) => sum + (s.timesheet?.status === "approved" ? (s.timesheet.paySnapshot?.netHours || 0) : 0), 0);
+            const approvedPay = g.shifts.reduce((sum, s) => sum + (s.timesheet?.status === "approved" ? (s.timesheet.paySnapshot?.netPay || 0) : 0), 0);
+            return (
+              <div key={g.run || "unassigned"}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "6px 2px", borderBottom: "1px solid var(--border)", marginBottom: 8 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700 }}>{g.run || "Unassigned"}</div>
+                  <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Approved {approvedCount} of {g.shifts.length} · {approvedHours.toFixed(2)} h · ${approvedPay.toFixed(2)} est.</div>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {g.shifts.map((s) => (
+                    <ShiftReviewRow
+                      key={s.id} shift={s} onChanged={onChanged}
+                      account={accountByLogin.get(s.patrolmanLoginName)}
+                      payRateTemplates={payRateTemplates} payRateRules={payRateRules} publicHolidays={publicHolidays} templateById={templateById}
+                    />
+                  ))}
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -7883,11 +8244,12 @@ const TIMESHEET_STATUS_META = {
   rejected: { label: "Rejected", color: "var(--breach)" },
 };
 
-function ShiftReviewRow({ shift, onChanged }) {
+function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRules, publicHolidays, templateById }) {
   const [showApprove, setShowApprove] = useState(false);
   const [approveStart, setApproveStart] = useState("");
   const [approveEnd, setApproveEnd] = useState("");
   const [approveBreak, setApproveBreak] = useState(0);
+  const [approveTemplateId, setApproveTemplateId] = useState("");
   const [showReject, setShowReject] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -7899,17 +8261,26 @@ function ShiftReviewRow({ shift, onChanged }) {
   const statusMeta = TIMESHEET_STATUS_META[ts.status || "open"];
   const failedAttempts = (shift.clockAttempts || []).filter((a) => a.result !== "ok");
 
+  const resolvedRule = resolveRateRule(payRateRules, { dateIso: shift.date, staffLoginName: shift.patrolmanLoginName, run: shift.region });
+  const resolvedTemplateId = resolvedRule?.templateId || "";
+
   function openApprove(prefillStart, prefillEnd) {
     setApproveStart(toLocalInputValue(prefillStart));
     setApproveEnd(toLocalInputValue(prefillEnd));
     setApproveBreak(ts.guardBreakMinutes || 0);
+    setApproveTemplateId(ts.payTemplateId || resolvedTemplateId);
     setShowReject(false);
     setShowApprove(true);
   }
+
+  const previewTemplate = templateById.get(approveTemplateId) || null;
+  const preview = showApprove && approveStart && approveEnd
+    ? computeShiftPay({ start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: Number(approveBreak) || 0 }, previewTemplate, publicHolidays)
+    : null;
   async function doApprove() {
     setBusy(true);
     try {
-      const updated = await reviewTimesheet({ shiftId: shift.id, action: "approve", start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: approveBreak });
+      const updated = await reviewTimesheet({ shiftId: shift.id, action: "approve", start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: approveBreak, payTemplateId: approveTemplateId || null });
       onChanged(updated); setShowApprove(false); showToast("Approved.");
     } catch (e) { showToast(e.message || "Couldn't approve.", "error"); }
     setBusy(false);
@@ -7938,6 +8309,12 @@ function ShiftReviewRow({ shift, onChanged }) {
           <div style={{ fontWeight: 700, fontSize: 13 }}>{shift.patrolmanName} · {shift.siteName}</div>
           <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{shift.date} · Rostered {shift.startTime}–{shift.endTime} · {shift.confirmation}</div>
         </div>
+        {ts.status === "approved" && ts.paySnapshot && (
+          <div style={{ fontSize: 12.5, textAlign: "right", flexShrink: 0 }}>
+            <div style={{ fontWeight: 700 }}>${ts.paySnapshot.netPay.toFixed(2)}</div>
+            <div style={{ fontSize: 10.5, color: "var(--text-dim)" }}>{ts.paySnapshot.netHours.toFixed(2)} h · {ts.paySnapshot.templateName}</div>
+          </div>
+        )}
         <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: statusMeta.color, border: `1px solid ${statusMeta.color}55`, background: `${statusMeta.color}18`, padding: "3px 8px", borderRadius: 20, flexShrink: 0 }}>{statusMeta.label}</span>
       </div>
 
@@ -7976,6 +8353,17 @@ function ShiftReviewRow({ shift, onChanged }) {
             <input type="datetime-local" value={approveStart} onChange={(e) => setApproveStart(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
             <input type="datetime-local" value={approveEnd} onChange={(e) => setApproveEnd(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
             <input type="number" min={0} value={approveBreak} onChange={(e) => setApproveBreak(Number(e.target.value))} placeholder="Break (min)" style={{ ...selectStyle, fontSize: 12, width: 110 }} />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8, flexWrap: "wrap" }}>
+            <select value={approveTemplateId} onChange={(e) => setApproveTemplateId(e.target.value)} style={{ ...selectStyle, fontSize: 12, width: 180 }}>
+              <option value="">No rate template</option>
+              {payRateTemplates.map((t) => <option key={t.id} value={t.id}>{t.name}{t.id === resolvedTemplateId ? " (resolved)" : ""}</option>)}
+            </select>
+            {preview && (
+              <div style={{ fontSize: 12 }}>
+                <b>${preview.netPay.toFixed(2)}</b> est. · {preview.netHours.toFixed(2)} h
+              </div>
+            )}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowApprove(false)}>Cancel</button>
@@ -8058,21 +8446,28 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
   const rows = patrolmen.map((p) => {
     const hoursData = byLogin[p.loginName];
     const jobHours = hoursData?.hours || 0;
-    const patrolmanShifts = approvedShiftsInPeriod.filter((s) => s.patrolmanLoginName === p.loginName);
-    const shiftHours = patrolmanShifts.reduce((sum, s) => {
-      const ts = s.timesheet;
-      const ms = new Date(ts.approvedEnd).getTime() - new Date(ts.approvedStart).getTime() - (ts.approvedBreakMinutes || 0) * 60000;
-      return sum + Math.max(0, ms) / 3600000;
-    }, 0);
-    const hours = Math.round((jobHours + shiftHours) * 100) / 100;
     const rate = p.payRate != null && p.payRate !== "" ? Number(p.payRate) : null;
-    const payAmount = rate != null ? Math.round(hours * rate * 100) / 100 : null;
+    const jobPay = rate != null ? Math.round(jobHours * rate * 100) / 100 : null;
+
+    // Rostered-shift pay is never recomputed here — it's whatever
+    // amount was frozen into paySnapshot at approval time (see
+    // api/patrol-shifts.js), using Pay Rates at the moment Dan approved
+    // it, so a later Rate Rule/Template edit can't retroactively change
+    // pay someone's already been paid for.
+    const patrolmanShifts = approvedShiftsInPeriod.filter((s) => s.patrolmanLoginName === p.loginName);
+    const shiftHours = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netHours || 0), 0);
+    const shiftPay = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netPay || 0), 0);
+    const unratedShifts = patrolmanShifts.filter((s) => !s.timesheet.paySnapshot).length;
+
+    const hours = Math.round((jobHours + shiftHours) * 100) / 100;
+    const jobPayKnown = jobHours === 0 || rate != null;
+    const payAmount = jobPayKnown ? Math.round(((jobPay || 0) + shiftPay) * 100) / 100 : null;
     const adjustmentsForP = periodAdjustments.filter((a) => a.patrolmanLoginName === p.loginName);
     const netAdjustments = adjustmentsForP.reduce((sum, a) => sum + (a.type === "addition" ? a.amount : -a.amount), 0);
     const finalPay = payAmount != null ? Math.round((payAmount + netAdjustments) * 100) / 100 : null;
     const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
     const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
-    return { account: p, hours, jobHours, shiftHours, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+    return { account: p, hours, jobHours, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
   });
 
   async function togglePaid(row) {
@@ -8112,7 +8507,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
       </div>
 
       <div style={{ padding: "10px 14px", borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)", fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
-        Hours combine real onsite/offsite times on dispatched jobs with approved clock-in/out hours from rostered shifts (Timesheets tab) within this period — nothing to type in. Set a patrolman's pay rate and bank details from Staff, the bank icon next to their login.
+        Hours combine real onsite/offsite times on dispatched jobs (paid at the patrolman's flat rate — set from Staff) with approved rostered shifts from Timesheets (paid per Pay Rates, frozen at the amount approved — a later rate change never retroactively alters it).
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -8130,7 +8525,8 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                     <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
                       {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"}{r.shifts.length > 0 ? ` · ${r.shifts.length} shift${r.shifts.length === 1 ? "" : "s"}` : ""} · {r.hours.toFixed(2)} hrs
                       {!r.hasBankDetails && <span style={{ color: "var(--warn)" }}> · No bank details</span>}
-                      {r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
+                      {r.jobHours > 0 && r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
+                      {r.unratedShifts > 0 && <span style={{ color: "var(--warn)" }}> · {r.unratedShifts} shift{r.unratedShifts === 1 ? "" : "s"} with no Pay Rate resolved</span>}
                     </div>
                   </div>
                   <div style={{ fontSize: 12.5, width: 85, textAlign: "right" }}>{r.payAmount != null ? `$${r.payAmount.toFixed(2)}` : "—"}</div>
@@ -8173,20 +8569,21 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                       <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse", marginTop: 8 }}>
                         <thead>
                           <tr style={{ color: "var(--text-dim)", textAlign: "left" }}>
-                            <th style={{ padding: "3px 6px" }}>Shift</th><th>Site</th><th>Approved start</th><th>Approved end</th><th style={{ textAlign: "right" }}>Hours</th>
+                            <th style={{ padding: "3px 6px" }}>Shift</th><th>Run</th><th>Approved start</th><th>Approved end</th><th>Rate</th><th style={{ textAlign: "right" }}>Hours</th><th style={{ textAlign: "right" }}>Pay</th>
                           </tr>
                         </thead>
                         <tbody>
                           {r.shifts.map((s) => {
-                            const ts = s.timesheet;
-                            const ms = new Date(ts.approvedEnd).getTime() - new Date(ts.approvedStart).getTime() - (ts.approvedBreakMinutes || 0) * 60000;
+                            const snap = s.timesheet.paySnapshot;
                             return (
                               <tr key={s.id}>
                                 <td style={{ padding: "3px 6px" }}>{s.date}</td>
                                 <td>{s.siteName}</td>
-                                <td>{fmtDateTime(ts.approvedStart)}</td>
-                                <td>{fmtDateTime(ts.approvedEnd)}</td>
-                                <td style={{ textAlign: "right" }}>{(Math.max(0, ms) / 3600000).toFixed(2)}</td>
+                                <td>{fmtDateTime(s.timesheet.approvedStart)}</td>
+                                <td>{fmtDateTime(s.timesheet.approvedEnd)}</td>
+                                <td>{snap?.templateName || <span style={{ color: "var(--warn)" }}>none</span>}</td>
+                                <td style={{ textAlign: "right" }}>{(snap?.netHours || 0).toFixed(2)}</td>
+                                <td style={{ textAlign: "right" }}>${(snap?.netPay || 0).toFixed(2)}</td>
                               </tr>
                             );
                           })}
@@ -10421,9 +10818,12 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
       )}
       {editingPay && (
         <div style={{ marginTop: 8, padding: 10, borderRadius: 7, background: "var(--panel-alt)", border: "1px solid var(--border)" }}>
+          <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 8 }}>
+            This flat rate pays alarm-response job hours only. Rostered shift hours (Timesheets) are paid through Pay Rates instead, which supports day/night/weekend/holiday tiers.
+          </div>
           <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Pay rate ($/hour)</div>
+              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Pay rate ($/hour) — job hours</div>
               <input type="number" min={0} step={0.5} value={payRate} onChange={(e) => setPayRate(e.target.value)} placeholder="e.g. 35" style={{ ...selectStyle, fontSize: 12 }} />
             </div>
             <div style={{ flex: 1 }}>

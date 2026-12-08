@@ -25,6 +25,12 @@ const PUBLISHED_WEEKS_KEY = "ops:publishedWeeks";
 const PAY_ADJUSTMENTS_KEY = "ops:payAdjustments";
 const PAY_PERIOD_STATUS_KEY = "ops:payPeriodStatus";
 const RUN_START_POINTS_KEY = "ops:runStartPoints";
+// Mirrors Guard Platform's rate_templates/rate_template_lines — see
+// api/_lib/payRates.js for how a template's lines are actually applied.
+const PAY_RATE_TEMPLATES_KEY = "ops:payRateTemplates";
+// Mirrors Guard Platform's rate_rules — assigns a template to a guard
+// and/or a run (see resolveRateRule in api/_lib/payRates.js).
+const PAY_RATE_RULES_KEY = "ops:payRateRules";
 
 // Patrol Ops (Regions, Patrol Sites, Run Sheets) is a private pilot for
 // one manager login right now, not every manager — mirrors the client's
@@ -150,6 +156,52 @@ function applyIncidentTemplatesOp(current, op, payload) {
   }
 }
 
+// Same add/update/remove-by-id shape as applyIncidentTemplatesOp above —
+// a rate template (name + its lines) is its own entity.
+function applyPayRateTemplatesOp(current, op, payload) {
+  switch (op) {
+    case "add": {
+      const record = payload?.record;
+      if (!record || !record.id) throw new Error("record is required");
+      return [...current, record];
+    }
+    case "update": {
+      const { id, record } = payload || {};
+      if (!id || !record) throw new Error("id and record are required");
+      return current.map((r) => (r.id === id ? { ...record, id } : r));
+    }
+    case "remove": {
+      if (!payload?.id) throw new Error("id is required");
+      return current.filter((r) => r.id !== payload.id);
+    }
+    default:
+      throw new Error(`Unknown pay rate templates op: ${op}`);
+  }
+}
+
+// Same shape again, for the rules that assign a template to a guard
+// and/or a run — see resolveRateRule in api/_lib/payRates.js.
+function applyPayRateRulesOp(current, op, payload) {
+  switch (op) {
+    case "add": {
+      const record = payload?.record;
+      if (!record || !record.id) throw new Error("record is required");
+      return [...current, record];
+    }
+    case "update": {
+      const { id, record } = payload || {};
+      if (!id || !record) throw new Error("id and record are required");
+      return current.map((r) => (r.id === id ? { ...record, id } : r));
+    }
+    case "remove": {
+      if (!payload?.id) throw new Error("id is required");
+      return current.filter((r) => r.id !== payload.id);
+    }
+    default:
+      throw new Error(`Unknown pay rate rules op: ${op}`);
+  }
+}
+
 // Which Mon-Sun weeks Dan has marked "Published" in the new Schedule
 // preview — just a marker he can see, not a gate on what the patrolman
 // app shows (that still reads every roster entry unconditionally, same
@@ -224,6 +276,8 @@ const DAN_ONLY_PILOT_KEYS = {
   [PAY_ADJUSTMENTS_KEY]: applyPayAdjustmentsOp,
   [PAY_PERIOD_STATUS_KEY]: applyPayPeriodStatusOp,
   [RUN_START_POINTS_KEY]: applyRunStartPointsOp,
+  [PAY_RATE_TEMPLATES_KEY]: applyPayRateTemplatesOp,
+  [PAY_RATE_RULES_KEY]: applyPayRateRulesOp,
 };
 
 const PUBLIC_READ_KEYS = new Set(["ops:logo", "ops:companyName"]);

@@ -23,10 +23,14 @@
 
 import { requireRole } from "./_lib/auth.js";
 import { kvGet, kvSet } from "./_lib/supabase.js";
+import { computeShiftPay, resolveRateRule } from "./_lib/payRates.js";
 
 const ROSTER_KEY = "ops:roster";
 const ATTENDANCE_KEY = "ops:rosterAttendance";
 const RUN_START_POINTS_KEY = "ops:runStartPoints";
+const PAY_RATE_TEMPLATES_KEY = "ops:payRateTemplates";
+const PAY_RATE_RULES_KEY = "ops:payRateRules";
+const PUBLIC_HOLIDAYS_KEY = "ops:publicHolidays";
 
 const MAX_GPS_ACCURACY_M = 150;
 const CLOCK_IN_EARLY_MINUTES = 15;
@@ -64,7 +68,7 @@ function blankTimesheet() {
     status: "open",
     guardStart: null, guardEnd: null, guardBreakMinutes: null, guardNote: "", guardUpdatedAt: null,
     approvedStart: null, approvedEnd: null, approvedBreakMinutes: null, approvedBy: null, approvedAt: null,
-    rejectReason: "",
+    rejectReason: "", payTemplateId: null, paySnapshot: null,
   };
 }
 function blankAttendanceRow(rosterEntryId) {
@@ -261,7 +265,7 @@ export default async function handler(req, res) {
   }
 
   if (mode === "review") {
-    const { shiftId, action, start, end, breakMinutes, reason } = body;
+    const { shiftId, action, start, end, breakMinutes, reason, payTemplateId } = body;
     if (!shiftId || !["approve", "reject", "unapprove"].includes(action)) {
       return res.status(400).json({ error: "shiftId and a valid action are required." });
     }
@@ -275,10 +279,26 @@ export default async function handler(req, res) {
 
       if (action === "approve") {
         if (!start || !end) return res.status(400).json({ error: "start and end are required to approve." });
+        const breakMins = breakMinutes != null ? Number(breakMinutes) : 0;
+        // Resolves which Rate Template pays this shift — an explicit
+        // payTemplateId overrides the auto-resolved one (see
+        // resolveRateRule), same as Guard Platform's per-shift override.
+        // Either way the computed amount is frozen into paySnapshot right
+        // now, so a later Rate Rule/Template edit never retroactively
+        // changes pay that's already been approved — only un-approving
+        // (below) clears the snapshot and forces a fresh resolve.
+        const [templates, rules, publicHolidays] = await Promise.all([
+          loadJsonArray(PAY_RATE_TEMPLATES_KEY), loadJsonArray(PAY_RATE_RULES_KEY), loadJsonArray(PUBLIC_HOLIDAYS_KEY),
+        ]);
+        const resolved = resolveRateRule(rules, { dateIso: entry.date, staffLoginName: entry.patrolmanLoginName, run: entry.run });
+        const finalTemplateId = payTemplateId || resolved?.templateId || null;
+        const template = templates.find((t) => t.id === finalTemplateId) || null;
+        const calc = computeShiftPay({ start, end, breakMinutes: breakMins }, template, publicHolidays);
         row.timesheet = {
           ...row.timesheet, status: "approved",
-          approvedStart: start, approvedEnd: end, approvedBreakMinutes: breakMinutes != null ? Number(breakMinutes) : 0,
+          approvedStart: start, approvedEnd: end, approvedBreakMinutes: breakMins,
           approvedBy: session.displayName, approvedAt: new Date().toISOString(), rejectReason: "",
+          payTemplateId: finalTemplateId, paySnapshot: template ? { templateName: template.name, ...calc } : null,
         };
       } else if (action === "reject") {
         row.timesheet = {
@@ -286,7 +306,10 @@ export default async function handler(req, res) {
           approvedBy: session.displayName, approvedAt: new Date().toISOString(), rejectReason: (reason || "").trim(),
         };
       } else {
-        row.timesheet = { ...row.timesheet, status: "open", approvedStart: null, approvedEnd: null, approvedBreakMinutes: null, approvedBy: null, approvedAt: null, rejectReason: "" };
+        row.timesheet = {
+          ...row.timesheet, status: "open", approvedStart: null, approvedEnd: null, approvedBreakMinutes: null,
+          approvedBy: null, approvedAt: null, rejectReason: "", payTemplateId: null, paySnapshot: null,
+        };
       }
       if (idx === -1) attendance.push(row); else attendance[idx] = row;
       await saveAttendance(attendance);

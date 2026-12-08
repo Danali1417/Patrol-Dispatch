@@ -56,8 +56,8 @@ export async function fetchAllShifts() {
   return body.shifts || [];
 }
 
-export async function reviewTimesheet({ shiftId, action, start, end, breakMinutes, reason }) {
-  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "review", shiftId, action, start, end, breakMinutes, reason }) });
+export async function reviewTimesheet({ shiftId, action, start, end, breakMinutes, reason, payTemplateId }) {
+  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "review", shiftId, action, start, end, breakMinutes, reason, payTemplateId }) });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Couldn't save — try again (${res.status})`);
   return body.shift;
