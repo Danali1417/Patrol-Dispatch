@@ -8773,9 +8773,14 @@ function ControlRoomSchedulePreview({ permanentPatrolSites, roster, persistRoste
         </label>
       );
     }
+    const clockable = !!(e.startTime && e.endTime);
     return (
-      <button type="button" onClick={() => { setCreating(null); setEditing(e); }} title="Edit this roster entry" style={box}>
-        <div style={{ fontWeight: 600 }}>{top}</div>
+      <button
+        type="button" onClick={() => { setCreating(null); setEditing(e); }}
+        title={clockable ? `Clockable ${e.startTime}–${e.endTime} — shows in Timesheets` : "No clock-in times set — won't show in Timesheets. Click to add them."}
+        style={box}
+      >
+        <div style={{ fontWeight: 600 }}>{top} {clockable ? <span style={{ color: "var(--ok)" }}>●</span> : <span style={{ color: "var(--warn)" }} title="No clock-in times set">●</span>}</div>
         {sub && <div style={{ color: "var(--text-dim)" }}>{sub}</div>}
       </button>
     );
