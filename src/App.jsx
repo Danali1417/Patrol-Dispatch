@@ -5,7 +5,7 @@ import {
   ShieldAlert, ArrowLeft, Building2, Settings, Lock, Eye, EyeOff,
   Users, UserPlus, Power, Trash2, RotateCcw, Upload, Phone, CalendarDays, Ban,
   FileText, Download, Archive, Pencil, MessageSquare, Navigation, RefreshCw, Image as ImageIcon, CreditCard, LayoutDashboard, Truck,
-  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown, Landmark
+  CheckSquare, Circle, Hash, Pin, ChevronUp, ChevronDown, Landmark, Megaphone
 } from "lucide-react";
 import {
   STATUS_META, fmtTime, fmtDateTime, isoDateOnly, isoTimeOnly,
@@ -31,6 +31,7 @@ import {
   fetchAllShifts, createShift, cancelShift, editShift, reviewTimesheet,
 } from "./patrolShifts.js";
 import { fetchMyRuns, startRun, visitRunSite, finishRun, fetchTodaysRunLogs } from "./patrolRuns.js";
+import { fetchNotices, createNotice, updateNotice, removeNotice, noticeStatus } from "./controlRoomNotices.js";
 import { fetchJobChat, sendJobChatMessage } from "./jobChat.js";
 import { searchArchivedJobs, fetchArchivedJobsInRange, resetArchiveAndPhotos, previewSiteRecovery } from "./jobArchive.js";
 import { notifyLongAttendance } from "./longAttendanceAlert.js";
@@ -2524,6 +2525,7 @@ function OperatorView({ session, jobs, accounts, sites, persistSites, zones, ros
           { id: "logs", label: "Logs & analysis", icon: BarChart3 },
         ]}
       />
+      <NoticeTicker />
 
       <div style={{ padding: 20, maxWidth: 1180, margin: "0 auto" }}>
         {tab === "dashboard" && <OperatorDashboard session={session} jobs={jobs} roster={roster} now={now} onOpenJob={(id) => { setTab("board"); selectJob(id); }} onNavigate={goTab} />}
@@ -5891,6 +5893,168 @@ function Stat({ label, value, accent }) {
    PATROLMAN VIEW
 ---------------------------------------------------------------- */
 
+// A scrolling "can't miss it" reminder bar for Control Room (operator
+// logins, and Dan's manager pilot — see OperatorView/ControlRoomShell,
+// the only two places this is rendered) — never mounted anywhere a
+// patrolman/provider session could reach it. Polls every 60s (notices
+// change rarely, unlike the job board) and renders nothing at all when
+// no notice is currently live — see noticeStatus in controlRoomNotices.js.
+function NoticeTicker() {
+  const [notices, setNotices] = useState([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    function load() {
+      fetchNotices().then((n) => { if (!cancelled) setNotices(n); }).catch(() => {});
+    }
+    load();
+    const interval = setInterval(load, 60000);
+    return () => { cancelled = true; clearInterval(interval); };
+  }, []);
+
+  const live = notices.filter((n) => noticeStatus(n) === "live");
+  if (live.length === 0) return null;
+
+  const track = [...live, ...live]; // duplicated so the scroll loop has no gap
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", height: 34, background: "var(--accent-dim)", borderBottom: "1px solid var(--accent)", overflow: "hidden" }}>
+      <style>{`
+        @keyframes notice-ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+        .notice-ticker-track { animation: notice-ticker-scroll 26s linear infinite; }
+        @media (prefers-reduced-motion: reduce) { .notice-ticker-track { animation: none; } }
+      `}</style>
+      <div style={{ flexShrink: 0, height: "100%", display: "flex", alignItems: "center", gap: 6, padding: "0 12px", background: "var(--accent)", color: "#3D2600", fontSize: 10.5, fontWeight: 800, letterSpacing: "0.04em", textTransform: "uppercase" }}>
+        <Megaphone size={12} /> Notice
+      </div>
+      <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
+        <div className="notice-ticker-track" style={{ display: "flex", gap: 48, whiteSpace: "nowrap", width: "max-content" }}>
+          {track.map((n, i) => (
+            <React.Fragment key={`${n.id}-${i}`}>
+              {i > 0 && <span style={{ opacity: 0.45, color: "#3D2600" }}>●</span>}
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "#3D2600" }}>{n.text}</span>
+            </React.Fragment>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Dan-only — create/edit/remove the notices NoticeTicker scrolls through.
+// Any operator/manager can read the list (see api/notices.js), but only
+// Dan can write one, same gate as the rest of this Control Room pilot.
+function ControlRoomNoticesManager() {
+  const [notices, setNotices] = useState(null);
+  const [error, setError] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [text, setText] = useState("");
+  const [showFrom, setShowFrom] = useState(toLocalInputValue(new Date().toISOString()));
+  const [showUntil, setShowUntil] = useState(toLocalInputValue(new Date(Date.now() + 12 * 3600000).toISOString()));
+  const [busy, setBusy] = useState(false);
+  const showToast = useToast();
+  const showConfirm = useConfirm();
+
+  async function load() {
+    try { setNotices(await fetchNotices()); setError(""); } catch (e) { setError(e.message || "Couldn't load notices."); }
+  }
+  useEffect(() => { load(); }, []);
+
+  function startEdit(n) {
+    setEditingId(n.id);
+    setText(n.text);
+    setShowFrom(toLocalInputValue(n.showFrom));
+    setShowUntil(toLocalInputValue(n.showUntil));
+  }
+  function resetForm() {
+    setEditingId(null);
+    setText("");
+    setShowFrom(toLocalInputValue(new Date().toISOString()));
+    setShowUntil(toLocalInputValue(new Date(Date.now() + 12 * 3600000).toISOString()));
+  }
+
+  async function save() {
+    if (!text.trim()) return;
+    setBusy(true);
+    try {
+      const payload = { text: text.trim(), showFrom: fromLocalInputValue(showFrom), showUntil: fromLocalInputValue(showUntil) };
+      if (editingId) await updateNotice({ id: editingId, ...payload });
+      else await createNotice(payload);
+      showToast(editingId ? "Notice saved." : "Notice added.");
+      resetForm();
+      load();
+    } catch (e) { showToast(e.message || "Couldn't save — try again.", "error"); }
+    setBusy(false);
+  }
+
+  function remove(n) {
+    showConfirm(`Remove this notice?\n\n"${n.text}"`, async () => {
+      try { await removeNotice(n.id); showToast("Notice removed."); load(); } catch (e) { showToast(e.message || "Couldn't remove — try again.", "error"); }
+    });
+  }
+
+  const NOTICE_STATUS_META = {
+    live: { label: "Live now", color: "var(--ok)", bg: "#F0FDF4" },
+    scheduled: { label: "Scheduled", color: "var(--warn)", bg: "var(--accent-dim)" },
+    expired: { label: "Expired", color: "var(--text-dim)", bg: "var(--panel-alt)" },
+  };
+
+  const sorted = notices ? [...notices].sort((a, b) => new Date(b.showFrom) - new Date(a.showFrom)) : [];
+
+  return (
+    <div style={{ maxWidth: 640 }}>
+      <SectionTitle icon={Megaphone} title={editingId ? "Edit notice" : "+ New notice"} small />
+      <div style={{ padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)", marginBottom: 20 }}>
+        <Field label="Notice text">
+          <textarea
+            rows={2} value={text} onChange={(e) => setText(e.target.value)}
+            placeholder={`e.g. "Westfield Loading Dock — lockup required 10:00pm–6:00am tonight, not the usual 11:00pm."`}
+            style={{ ...selectStyle, resize: "vertical" }}
+          />
+        </Field>
+        <div style={{ display: "flex", gap: 10 }}>
+          <Field label="Show from" style={{ flex: 1 }}><input type="datetime-local" value={showFrom} onChange={(e) => setShowFrom(e.target.value)} style={selectStyle} /></Field>
+          <Field label="Show until" style={{ flex: 1 }}><input type="datetime-local" value={showUntil} onChange={(e) => setShowUntil(e.target.value)} style={selectStyle} /></Field>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button disabled={!text.trim() || busy} onClick={save} style={{ ...primaryBtn, opacity: text.trim() ? 1 : 0.5 }}>{busy ? "Saving…" : editingId ? "Save changes" : "Save notice"}</button>
+          {editingId && <button onClick={resetForm} style={secondaryBtn}>Cancel</button>}
+        </div>
+      </div>
+
+      <SectionTitle icon={Megaphone} title="Notices" small />
+      {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 10 }}>{error}</div>}
+      {notices === null && !error ? (
+        <Empty text="Loading…" />
+      ) : sorted.length === 0 ? (
+        <Empty text="No notices yet." />
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {sorted.map((n) => {
+            const status = noticeStatus(n);
+            const meta = NOTICE_STATUS_META[status];
+            return (
+              <div key={n.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "11px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+                <div style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.03em", padding: "3px 8px", borderRadius: 999, flexShrink: 0, color: meta.color, background: meta.bg }}>{meta.label}</div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{n.text}</div>
+                  <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 3 }}>
+                    {status === "expired" ? "Showed" : "Showing"} {fmtDateTime(n.showFrom)} → {fmtDateTime(n.showUntil)}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                  <button onClick={() => startEdit(n)} title="Edit" style={iconBtn}><Pencil size={13} /></button>
+                  <button onClick={() => remove(n)} title="Remove" style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function JobAlertsBanner({
   title = "Get notified the moment a job is dispatched to you",
   subtitle = "Even with your phone locked — open the notification to confirm your ETA and acknowledge.",
@@ -7485,6 +7649,7 @@ const CONTROL_ROOM_NAV = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "schedule", label: "Schedule", icon: CalendarDays },
   { id: "dispatch", label: "Dispatch Board", icon: ShieldAlert },
+  { id: "notices", label: "Notices", icon: Megaphone },
   { id: "sites", label: "Permanent Patrol Sites", icon: MapPin },
   { id: "reports", label: "Reports", icon: BarChart3 },
   { id: "incident", label: "Incident", icon: AlertTriangle },
@@ -7595,8 +7760,10 @@ function ControlRoomShell(props) {
             </span>
           </div>
         </div>
+        <NoticeTicker />
 
         <div style={{ padding: 20 }}>
+          {tab === "notices" && <ControlRoomNoticesManager />}
           {tab === "dashboard" && <ControlRoomDashboard jobs={jobs} onNavigate={setTab} />}
           {tab === "schedule" && (
             <ControlRoomSchedulePreview
