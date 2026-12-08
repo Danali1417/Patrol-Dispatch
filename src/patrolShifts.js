@@ -1,6 +1,9 @@
-// Client side of rostered Patrol Shifts — confirm/clock-in/clock-out/
-// suggest-a-correction (patrolman/provider), and create/list/review
-// (Dan's Control Room). See api/patrol-shifts.js for the real mechanics.
+// Client side of clock-in/out and timesheet approval on existing Roster
+// entries — confirm/clock-in/clock-out/suggest-a-correction (patrolman/
+// provider), and list/review (Dan's Control Room). There's no
+// create/cancel/edit here: a roster entry becomes clockable the moment
+// it has start/end times, set from Roster/Schedule itself (see
+// api/patrol-shifts.js for the real mechanics).
 
 import { getToken, reportUnauthorized } from "./auth.js";
 
@@ -51,27 +54,6 @@ export async function fetchAllShifts() {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Couldn't load shifts (${res.status})`);
   return body.shifts || [];
-}
-
-export async function createShift(data) {
-  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "create", ...data }) });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Couldn't create the shift (${res.status})`);
-  return body.shift;
-}
-
-export async function cancelShift(shiftId) {
-  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "cancel", shiftId }) });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Couldn't cancel the shift (${res.status})`);
-  return body;
-}
-
-export async function editShift({ shiftId, date, startTime, endTime }) {
-  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "editShift", shiftId, date, startTime, endTime }) });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Couldn't update the shift (${res.status})`);
-  return body.shift;
 }
 
 export async function reviewTimesheet({ shiftId, action, start, end, breakMinutes, reason }) {

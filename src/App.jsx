@@ -28,7 +28,7 @@ import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from
 import { fetchTimesheetSummary } from "./timesheets.js";
 import {
   fetchMyShifts, respondToShift, clockShift, suggestTimesheet,
-  fetchAllShifts, createShift, cancelShift, editShift, reviewTimesheet,
+  fetchAllShifts, reviewTimesheet,
 } from "./patrolShifts.js";
 import { fetchMyRuns, startRun, visitRunSite, finishRun, fetchTodaysRunLogs } from "./patrolRuns.js";
 import { fetchNotices, createNotice, updateNotice, removeNotice, noticeStatus } from "./controlRoomNotices.js";
@@ -7802,7 +7802,7 @@ function ControlRoomShell(props) {
             />
           )}
           {tab === "timesheets" && (
-            <ControlRoomTimesheets permanentPatrolSites={permanentPatrolSites} accounts={accounts} />
+            <ControlRoomTimesheets />
           )}
           {tab === "paysheets" && (
             <ControlRoomPaySheets
@@ -7831,54 +7831,32 @@ function ControlRoomShell(props) {
 // times), modeled on Guard Platform's own three-way split. See
 // api/patrol-shifts.js for the real mechanics (geofence-validated
 // clock-in, audit trail of every attempt).
-function ControlRoomTimesheets({ permanentPatrolSites, accounts }) {
+function ControlRoomTimesheets() {
   const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
-  const [showCreateForm, setShowCreateForm] = useState(false);
   const todayIso = isoDateOnly(new Date().toISOString());
   const [filterFrom, setFilterFrom] = useState(todayIso);
   const [filterTo, setFilterTo] = useState(isoDateOnly(new Date(Date.now() + 7 * 86400000).toISOString()));
-  const showToast = useToast();
-  const showConfirm = useConfirm();
 
   async function load() {
     try { setShifts(await fetchAllShifts()); setError(""); } catch (e) { setError(e.message || "Couldn't load shifts."); }
   }
   useEffect(() => { load(); }, []);
 
-  const patrolmen = accounts.filter((a) => a.role === "patrolman" || a.role === "provider");
-
   function onChanged(updated) {
     setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   }
-  function handleCancel(s) {
-    showConfirm(`Cancel this shift for ${s.patrolmanName}?`, async () => {
-      try {
-        await cancelShift(s.id);
-        setShifts((prev) => prev.map((x) => (x.id === s.id ? { ...x, status: "cancelled" } : x)));
-        showToast("Shift cancelled.");
-      } catch (e) { showToast(e.message || "Couldn't cancel.", "error"); }
-    });
-  }
 
   const filtered = (shifts || [])
-    .filter((s) => s.status !== "cancelled" && (!filterFrom || s.date >= filterFrom) && (!filterTo || s.date <= filterTo))
+    .filter((s) => (!filterFrom || s.date >= filterFrom) && (!filterTo || s.date <= filterTo))
     .sort((a, b) => new Date(`${a.date}T${a.startTime}`) - new Date(`${b.date}T${b.startTime}`));
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, flexWrap: "wrap", gap: 10 }}>
-        <SectionTitle icon={CalendarDays} title="Timesheets" small />
-        {!showCreateForm && <button style={primaryBtn} onClick={() => setShowCreateForm(true)}>+ Create shift</button>}
+      <SectionTitle icon={CalendarDays} title="Timesheets" small />
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14, maxWidth: 700 }}>
+        Every roster entry with a Clock-in start and end time set (Roster, or Schedule) shows up here automatically — nothing to create separately. Add or change those times from Roster if a shift is missing.
       </div>
-
-      {showCreateForm && (
-        <CreateShiftForm
-          sites={permanentPatrolSites} patrolmen={patrolmen}
-          onCreated={(s) => { setShifts((prev) => [...(prev || []), s]); setShowCreateForm(false); }}
-          onCancel={() => setShowCreateForm(false)}
-        />
-      )}
 
       <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
         <Field label="From" style={{ marginBottom: 0 }}><input type="date" value={filterFrom} onChange={(e) => setFilterFrom(e.target.value)} style={selectStyle} /></Field>
@@ -7889,73 +7867,12 @@ function ControlRoomTimesheets({ permanentPatrolSites, accounts }) {
       {shifts === null ? (
         <Empty text="Loading…" />
       ) : filtered.length === 0 ? (
-        <Empty text="No shifts in this range." />
+        <Empty text="No rostered shifts with clock-in times set in this range." />
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {filtered.map((s) => <ShiftReviewRow key={s.id} shift={s} onChanged={onChanged} onCancel={() => handleCancel(s)} />)}
+          {filtered.map((s) => <ShiftReviewRow key={s.id} shift={s} onChanged={onChanged} />)}
         </div>
       )}
-    </div>
-  );
-}
-
-function CreateShiftForm({ sites, patrolmen, onCreated, onCancel }) {
-  const [siteId, setSiteId] = useState(sites[0]?.id || "");
-  const [loginName, setLoginName] = useState(patrolmen[0]?.loginName || "");
-  const [date, setDate] = useState(isoDateOnly(new Date().toISOString()));
-  const [startTime, setStartTime] = useState("18:00");
-  const [endTime, setEndTime] = useState("06:00");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const showToast = useToast();
-
-  async function submit() {
-    if (!siteId || !loginName || !date || !startTime || !endTime) { setError("All fields are required."); return; }
-    setBusy(true); setError("");
-    try {
-      const site = sites.find((s) => s.id === siteId);
-      const patrolman = patrolmen.find((p) => p.loginName === loginName);
-      const shift = await createShift({
-        permanentPatrolSiteId: siteId, siteName: site?.name || "", patrolmanLoginName: loginName,
-        patrolmanName: patrolman?.displayName || loginName, date, startTime, endTime,
-      });
-      onCreated(shift);
-      showToast("Shift created.");
-    } catch (e) { setError(e.message || "Couldn't create the shift."); }
-    setBusy(false);
-  }
-
-  if (sites.length === 0) {
-    return <div style={{ padding: 14, borderRadius: 8, border: "1px dashed var(--border)", color: "var(--text-dim)", fontSize: 12.5, marginBottom: 16 }}>No Permanent Patrol Sites yet — add one first, under Permanent Patrol Sites.</div>;
-  }
-  if (patrolmen.length === 0) {
-    return <div style={{ padding: 14, borderRadius: 8, border: "1px dashed var(--border)", color: "var(--text-dim)", fontSize: 12.5, marginBottom: 16 }}>No patrolman/provider logins yet.</div>;
-  }
-
-  return (
-    <div style={{ padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel-alt)", marginBottom: 16, maxWidth: 620 }}>
-      <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
-        <Field label="Site" style={{ flex: 1 }}>
-          <select value={siteId} onChange={(e) => setSiteId(e.target.value)} style={selectStyle}>
-            {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-        </Field>
-        <Field label="Patrolman" style={{ flex: 1 }}>
-          <select value={loginName} onChange={(e) => setLoginName(e.target.value)} style={selectStyle}>
-            {patrolmen.map((p) => <option key={p.loginName} value={p.loginName}>{p.displayName || p.loginName}</option>)}
-          </select>
-        </Field>
-      </div>
-      <div style={{ display: "flex", gap: 10, marginBottom: 10 }}>
-        <Field label="Date" style={{ flex: 1 }}><input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={selectStyle} /></Field>
-        <Field label="Start" style={{ flex: 1 }}><Time24Input value={startTime} onChange={(e) => setStartTime(e.target.value)} style={selectStyle} /></Field>
-        <Field label="End" style={{ flex: 1 }}><Time24Input value={endTime} onChange={(e) => setEndTime(e.target.value)} style={selectStyle} /></Field>
-      </div>
-      {error && <div style={{ color: "var(--breach)", fontSize: 12, marginBottom: 10 }}>{error}</div>}
-      <div style={{ display: "flex", gap: 8 }}>
-        <button style={secondaryBtn} onClick={onCancel}>Cancel</button>
-        <button style={primaryBtn} disabled={busy} onClick={submit}>{busy ? "Creating…" : "Create shift"}</button>
-      </div>
     </div>
   );
 }
@@ -7966,7 +7883,7 @@ const TIMESHEET_STATUS_META = {
   rejected: { label: "Rejected", color: "var(--breach)" },
 };
 
-function ShiftReviewRow({ shift, onChanged, onCancel }) {
+function ShiftReviewRow({ shift, onChanged }) {
   const [showApprove, setShowApprove] = useState(false);
   const [approveStart, setApproveStart] = useState("");
   const [approveEnd, setApproveEnd] = useState("");
@@ -8022,7 +7939,6 @@ function ShiftReviewRow({ shift, onChanged, onCancel }) {
           <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{shift.date} · Rostered {shift.startTime}–{shift.endTime} · {shift.confirmation}</div>
         </div>
         <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: statusMeta.color, border: `1px solid ${statusMeta.color}55`, background: `${statusMeta.color}18`, padding: "3px 8px", borderRadius: 20, flexShrink: 0 }}>{statusMeta.label}</span>
-        {!shift.attendance?.clockInAt && <button onClick={onCancel} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }}>Cancel shift</button>}
       </div>
 
       <div style={{ marginTop: 10, fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
@@ -8636,6 +8552,8 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
   const [loginName, setLoginName] = useState(editing ? knownLogin || "__custom__" : "");
   const [customName, setCustomName] = useState(editing && !knownLogin ? editing.patrolmanName || "" : "");
   const [shift, setShift] = useState(editing?.shift || "");
+  const [startTime, setStartTime] = useState(editing?.startTime || "");
+  const [endTime, setEndTime] = useState(editing?.endTime || "");
   const [alsoDays, setAlsoDays] = useState([]);
   const [error, setError] = useState("");
   const account = patrolmen.find((p) => p.loginName === loginName);
@@ -8645,6 +8563,14 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
     setLoginName(v);
     const a = patrolmen.find((p) => p.loginName === v);
     if (a?.shift && !shift) setShift(a.shift);
+  }
+
+  function onShiftTextChange(text) {
+    setShift(text);
+    if (!startTime && !endTime) {
+      const parsed = parseShiftTimeRange(text);
+      if (parsed) { setStartTime(parsed.startTime); setEndTime(parsed.endTime); }
+    }
   }
 
   const [saving, setSaving] = useState(false);
@@ -8662,6 +8588,8 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
           patrolmanLoginName: account ? account.loginName : loginName === "__custom__" ? "" : editing.patrolmanLoginName || "",
           patrolmanName: name,
           shift: shift.trim(),
+          startTime: startTime || "",
+          endTime: endTime || "",
           contactNumber: account?.contactNumber || (account ? "" : editing.contactNumber || ""),
           securityLicenceNumber: account?.securityLicenceNumber || (account ? "" : editing.securityLicenceNumber || ""),
         },
@@ -8688,6 +8616,8 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
           patrolmanLoginName: account ? account.loginName : "",
           patrolmanName: name,
           shift: shift.trim(),
+          startTime: startTime || "",
+          endTime: endTime || "",
           contactNumber: account?.contactNumber || "",
           securityLicenceNumber: account?.securityLicenceNumber || "",
         },
@@ -8703,7 +8633,7 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
   const label = (iso) => new Date(`${iso}T00:00:00`).toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" });
   return (
     <div style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 16, background: "var(--panel)", maxWidth: 640 }}>
-      <SectionTitle icon={UserPlus} title={editing ? "Edit roster entry" : "Create shift"} small />
+      <SectionTitle icon={UserPlus} title={editing ? "Edit roster entry" : "Add to roster"} small />
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
         <Field label="Date" style={{ width: 170 }}>
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={selectStyle} />
@@ -8724,12 +8654,19 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
           </select>
         </Field>
         <Field label="Shift" style={{ flex: 1, minWidth: 160 }}>
-          <input value={shift} onChange={(e) => setShift(e.target.value)} placeholder="e.g. Night 22:00–06:00" style={selectStyle} />
+          <input value={shift} onChange={(e) => onShiftTextChange(e.target.value)} placeholder="e.g. Night 22:00–06:00" style={selectStyle} />
         </Field>
       </div>
       {loginName === "__custom__" && (
         <Field label="Name"><input value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="Patrolman's name" style={selectStyle} /></Field>
       )}
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <Field label="Clock-in start" style={{ width: 120 }}><Time24Input value={startTime} onChange={(e) => setStartTime(e.target.value)} style={selectStyle} /></Field>
+        <Field label="Clock-in end" style={{ width: 120 }}><Time24Input value={endTime} onChange={(e) => setEndTime(e.target.value)} style={selectStyle} /></Field>
+        <div style={{ flex: 1, minWidth: 200, fontSize: 11, color: "var(--text-dim)", paddingBottom: 10 }}>
+          Set both so this shows up in Timesheets for confirm/clock-in/clock-out. Leave blank for a roster entry with no clock-in tracking.
+        </div>
+      </div>
       {!editing && <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)", margin: "4px 0 6px" }}>Also on (this week)</div>}
       <div style={{ display: editing ? "none" : "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
         {weekDates.filter((d) => d !== date).map((d) => (
@@ -12180,6 +12117,18 @@ function parseTime24(text) {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+// Best-effort convenience only — Dan already types things like "1800-0600"
+// or "Night 22:00–06:00" into the free-text Shift field (see its own
+// placeholder text), so this prefills the real Start/End time pickers
+// from that text instead of asking for the same times twice. Never
+// overwrites times someone already set explicitly.
+function parseShiftTimeRange(text) {
+  const m = String(text || "").match(/(\d{1,2})[:.]?(\d{2})\s*[-–to]+\s*(\d{1,2})[:.]?(\d{2})/i);
+  if (!m) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  return { startTime: `${pad(m[1])}:${pad(m[2])}`, endTime: `${pad(m[3])}:${pad(m[4])}` };
+}
+
 function Time24Input({ value, onChange, style, ...rest }) {
   const [text, setText] = useState(value || "");
   const [bad, setBad] = useState(false);
@@ -12835,7 +12784,7 @@ function RosterImport({ zones, accounts, persistRoster }) {
 
 function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, persistPublicHolidays }) {
   const [selectedDate, setSelectedDate] = useState(todayISO());
-  const blank = { date: selectedDate, run: zones[0] || "Unassigned", patrolmanLoginName: "", patrolmanName: "", shift: "", contactNumber: "", securityLicenceNumber: "" };
+  const blank = { date: selectedDate, run: zones[0] || "Unassigned", patrolmanLoginName: "", patrolmanName: "", shift: "", startTime: "", endTime: "", contactNumber: "", securityLicenceNumber: "" };
   const [form, setForm] = useState(blank);
   const [editingId, setEditingId] = useState(null);
   const [error, setError] = useState("");
@@ -12935,7 +12884,18 @@ function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, pe
         )}
         <div style={{ display: "flex", gap: 12 }}>
           <Field label="Shift" style={{ flex: 1 }}>
-            <input value={form.shift} onChange={(e) => set("shift", e.target.value)} placeholder="e.g. 1800-0600" style={selectStyle} />
+            <input
+              value={form.shift}
+              onChange={(e) => {
+                const text = e.target.value;
+                setForm((f) => {
+                  const parsed = !f.startTime && !f.endTime ? parseShiftTimeRange(text) : null;
+                  return { ...f, shift: text, ...(parsed || {}) };
+                });
+              }}
+              placeholder="e.g. 1800-0600"
+              style={selectStyle}
+            />
           </Field>
           <Field label="Contact number" style={{ flex: 1 }}>
             <input value={form.contactNumber} onChange={(e) => set("contactNumber", e.target.value)} style={selectStyle} />
@@ -12943,6 +12903,13 @@ function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, pe
           <Field label="Security licence number" style={{ flex: 1 }}>
             <input value={form.securityLicenceNumber} onChange={(e) => set("securityLicenceNumber", e.target.value)} style={selectStyle} />
           </Field>
+        </div>
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-end" }}>
+          <Field label="Clock-in start" style={{ flex: 1 }}><Time24Input value={form.startTime} onChange={(e) => set("startTime", e.target.value)} style={selectStyle} /></Field>
+          <Field label="Clock-in end" style={{ flex: 1 }}><Time24Input value={form.endTime} onChange={(e) => set("endTime", e.target.value)} style={selectStyle} /></Field>
+          <div style={{ flex: 2, fontSize: 11, color: "var(--text-dim)", paddingBottom: 10 }}>
+            Set both to let {form.patrolmanName || "this patrolman"} confirm, clock in/out, and show up in Timesheets. Leave blank for a roster entry with no clock-in tracking.
+          </div>
         </div>
         {error && <div style={{ color: "var(--breach)", fontSize: 12, marginBottom: 10 }}>{error}</div>}
         <div style={{ display: "flex", gap: 8 }}>
@@ -12989,6 +12956,7 @@ function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, pe
                         <div style={{ fontSize: 13, fontWeight: 600 }}>{r.patrolmanName}</div>
                         <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
                           {r.shift || "No shift set"}{r.contactNumber ? ` · ${r.contactNumber}` : ""}{r.securityLicenceNumber ? ` · Lic ${r.securityLicenceNumber}` : ""}
+                          {r.startTime && r.endTime && <span style={{ color: "var(--ok)" }}> · Clockable {r.startTime}–{r.endTime}</span>}
                         </div>
                       </div>
                       <button onClick={() => startEdit(r)} title="Edit" style={iconBtn}><RotateCcw size={13} /></button>
