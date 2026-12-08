@@ -264,6 +264,53 @@ export default async function handler(req, res) {
     }
   }
 
+  if (mode === "manualClock") {
+    // Control Room clocking a patrolman in/out on their behalf — a phone
+    // died, no signal at the site, whatever the reason — so no GPS/geofence
+    // check runs here at all; a note explaining why is mandatory instead,
+    // and the attendance record is marked clockInMethod/clockOutMethod:
+    // "manual" with clockInBy/clockOutBy set to Dan's own login, so it's
+    // always clear in Timesheets that this wasn't the patrolman's own
+    // clock-in. `time` lets Dan backdate it to when it actually happened,
+    // defaulting to now.
+    const { shiftId, kind, time, note } = body;
+    if (!shiftId || !["in", "out"].includes(kind)) return res.status(400).json({ error: "shiftId and a valid kind are required." });
+    if (!note?.trim()) return res.status(400).json({ error: "A note explaining why Control Room is clocking this is required." });
+    try {
+      const [roster, attendance] = await Promise.all([loadJsonArray(ROSTER_KEY), loadJsonArray(ATTENDANCE_KEY)]);
+      const entry = roster.find((r) => r.id === shiftId && isClockable(r));
+      if (!entry) return res.status(404).json({ error: "Shift not found." });
+      const idx = attendance.findIndex((a) => a.rosterEntryId === shiftId);
+      const row = idx === -1 ? blankAttendanceRow(shiftId) : attendance[idx];
+      const atIso = time ? new Date(time).toISOString() : new Date().toISOString();
+
+      if (kind === "in") {
+        if (row.attendance?.clockInAt) return res.status(400).json({ error: "Already clocked in." });
+        if (row.confirmation === "pending") row.confirmation = "confirmed";
+        row.attendance = {
+          ...(row.attendance || {}),
+          clockInAt: atIso, clockInLat: null, clockInLng: null, clockInAccuracy: null,
+          clockInMethod: "manual", clockInBy: session.loginName, clockInNote: note.trim(),
+        };
+      } else {
+        if (!row.attendance?.clockInAt) return res.status(400).json({ error: "Not clocked in yet." });
+        if (row.attendance?.clockOutAt) return res.status(400).json({ error: "Already clocked out." });
+        row.attendance = {
+          ...row.attendance,
+          clockOutAt: atIso, clockOutLat: null, clockOutLng: null,
+          clockOutMethod: "manual", clockOutBy: session.loginName, clockOutNote: note.trim(),
+          clockOutDistanceM: null, clockOutOffSite: null,
+        };
+      }
+      if (idx === -1) attendance.push(row); else attendance[idx] = row;
+      await saveAttendance(attendance);
+      return res.status(200).json({ ok: true, shift: composeShift(entry, row) });
+    } catch (err) {
+      console.error("patrol-shifts (manualClock) failed:", err);
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  }
+
   if (mode === "review") {
     const { shiftId, action, start, end, breakMinutes, reason, payTemplateId } = body;
     if (!shiftId || !["approve", "reject", "unapprove"].includes(action)) {

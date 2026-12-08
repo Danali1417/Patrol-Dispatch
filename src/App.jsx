@@ -28,7 +28,7 @@ import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from
 import { fetchTimesheetSummary } from "./timesheets.js";
 import {
   fetchMyShifts, respondToShift, clockShift, suggestTimesheet,
-  fetchAllShifts, reviewTimesheet,
+  fetchAllShifts, reviewTimesheet, manualClockShift,
 } from "./patrolShifts.js";
 import { fetchMyRuns, startRun, visitRunSite, finishRun, fetchTodaysRunLogs } from "./patrolRuns.js";
 import { fetchNotices, createNotice, updateNotice, removeNotice, noticeStatus } from "./controlRoomNotices.js";
@@ -6491,6 +6491,8 @@ function PatrolShiftsView() {
 function PatrolShiftCard({ shift, onChanged }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [showClockInNote, setShowClockInNote] = useState(false);
+  const [clockInNote, setClockInNote] = useState("");
   const [showClockOutNote, setShowClockOutNote] = useState(false);
   const [clockOutNote, setClockOutNote] = useState("");
   const [showCorrection, setShowCorrection] = useState(false);
@@ -6518,9 +6520,9 @@ function PatrolShiftCard({ shift, onChanged }) {
     setBusy(true); setError("");
     try {
       const location = await getCurrentLocation();
-      const result = await clockShift({ shiftId: shift.id, kind: "in", lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy });
+      const result = await clockShift({ shiftId: shift.id, kind: "in", lat: location?.lat, lng: location?.lon, accuracy: location?.accuracy, note: clockInNote });
       if (!result.ok) setError(result.error);
-      else { onChanged(result.shift); showToast("Clocked in."); }
+      else { onChanged(result.shift); showToast("Clocked in."); setShowClockInNote(false); setClockInNote(""); }
     } catch (e) { setError(e.message || "Couldn't clock in."); }
     setBusy(false);
   }
@@ -6561,13 +6563,22 @@ function PatrolShiftCard({ shift, onChanged }) {
           {onShift ? (
             <>
               <div style={{ fontSize: 12, color: "var(--ok)", fontWeight: 600, marginBottom: 8 }}>On duty since {fmtTime(shift.attendance.clockInAt)}</div>
-              {showClockOutNote && (
-                <input value={clockOutNote} onChange={(e) => setClockOutNote(e.target.value)} placeholder="Reason for clocking out early" style={{ ...selectStyle, marginBottom: 8 }} />
+              {showClockOutNote ? (
+                <input value={clockOutNote} onChange={(e) => setClockOutNote(e.target.value)} placeholder="Note (optional) — e.g. reason for clocking out early" style={{ ...selectStyle, marginBottom: 8 }} />
+              ) : (
+                <button onClick={() => setShowClockOutNote(true)} style={{ ...secondaryBtn, padding: "4px 10px", fontSize: 11, marginBottom: 8 }}>+ Add a note</button>
               )}
               <button disabled={busy} onClick={doClockOut} style={{ ...primaryBtn, background: "var(--breach)" }}>{busy ? "…" : "Clock out"}</button>
             </>
           ) : clockableWindowOpen && !isPast ? (
-            <button disabled={busy} onClick={doClockIn} style={primaryBtn}>{busy ? "…" : "Clock in"}</button>
+            <>
+              {showClockInNote ? (
+                <input value={clockInNote} onChange={(e) => setClockInNote(e.target.value)} placeholder="Note (optional) — e.g. reason if you're late" style={{ ...selectStyle, marginBottom: 8 }} />
+              ) : (
+                <button onClick={() => setShowClockInNote(true)} style={{ ...secondaryBtn, padding: "4px 10px", fontSize: 11, marginBottom: 8 }}>+ Add a note</button>
+              )}
+              <button disabled={busy} onClick={doClockIn} style={primaryBtn}>{busy ? "…" : "Clock in"}</button>
+            </>
           ) : !isPast ? (
             <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Clock-in opens 15 minutes before the shift starts.</div>
           ) : (
@@ -6579,6 +6590,8 @@ function PatrolShiftCard({ shift, onChanged }) {
       {done && (
         <div style={{ marginTop: 10, fontSize: 12 }}>
           <div>Clocked {fmtTime(shift.attendance.clockInAt)} – {fmtTime(shift.attendance.clockOutAt)}</div>
+          {shift.attendance.clockInNote && <div style={{ color: "var(--text-dim)", fontSize: 11 }}>Clock-in note: "{shift.attendance.clockInNote}"</div>}
+          {shift.attendance.clockOutNote && <div style={{ color: "var(--text-dim)", fontSize: 11 }}>Clock-out note: "{shift.attendance.clockOutNote}"</div>}
           {shift.timesheet?.status === "approved" && <div style={{ color: "var(--ok)", marginTop: 4 }}>Approved: {fmtTime(shift.timesheet.approvedStart)} – {fmtTime(shift.timesheet.approvedEnd)}</div>}
           {shift.timesheet?.status === "rejected" && <div style={{ color: "var(--breach)", marginTop: 4 }}>Rejected{shift.timesheet.rejectReason ? `: ${shift.timesheet.rejectReason}` : ""}</div>}
           {shift.timesheet?.status !== "approved" && !showCorrection && (
@@ -8252,6 +8265,9 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
   const [approveTemplateId, setApproveTemplateId] = useState("");
   const [showReject, setShowReject] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
+  const [manualClockKind, setManualClockKind] = useState(null); // null | "in" | "out"
+  const [manualTime, setManualTime] = useState("");
+  const [manualNote, setManualNote] = useState("");
   const [busy, setBusy] = useState(false);
   const showToast = useToast();
 
@@ -8302,6 +8318,21 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
     setBusy(false);
   }
 
+  function openManualClock(kind) {
+    setManualTime(toLocalInputValue(new Date().toISOString()));
+    setManualNote("");
+    setManualClockKind(kind);
+  }
+  async function doManualClock() {
+    if (!manualNote.trim()) { showToast("A note explaining why is required.", "error"); return; }
+    setBusy(true);
+    try {
+      const updated = await manualClockShift({ shiftId: shift.id, kind: manualClockKind, time: fromLocalInputValue(manualTime), note: manualNote.trim() });
+      onChanged(updated); setManualClockKind(null); showToast(`Clocked ${manualClockKind} for ${shift.patrolmanName}.`);
+    } catch (e) { showToast(e.message || "Couldn't clock — try again.", "error"); }
+    setBusy(false);
+  }
+
   return (
     <div style={{ padding: "12px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -8322,7 +8353,11 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
         {shift.attendance?.clockInAt ? (
           <div>
             Clocked: {fmtDateTime(shift.attendance.clockInAt)} – {shift.attendance.clockOutAt ? fmtDateTime(shift.attendance.clockOutAt) : "still on shift"}
+            {shift.attendance.clockInMethod === "manual" && <span style={{ color: "var(--warn)" }}> · clocked in by Control Room</span>}
+            {shift.attendance.clockOutMethod === "manual" && <span style={{ color: "var(--warn)" }}> · clocked out by Control Room</span>}
             {shift.attendance.clockOutOffSite && <span style={{ color: "var(--warn)" }}> · clocked out {shift.attendance.clockOutDistanceM}m from site</span>}
+            {shift.attendance.clockInNote && <div style={{ color: "var(--text-dim)" }}>Clock-in note: "{shift.attendance.clockInNote}"</div>}
+            {shift.attendance.clockOutNote && <div style={{ color: "var(--text-dim)" }}>Clock-out note: "{shift.attendance.clockOutNote}"</div>}
           </div>
         ) : (
           <div style={{ color: "var(--text-dim)" }}>Not clocked in yet.</div>
@@ -8341,10 +8376,32 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
           )}
           {ts.guardStart && <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(ts.guardStart, ts.guardEnd)}>Use suggested</button>}
           <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }} onClick={() => { setShowApprove(false); setShowReject((v) => !v); }}>Reject</button>
+          {!shift.attendance?.clockInAt && (
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openManualClock("in")}>Clock in for them</button>
+          )}
+          {shift.attendance?.clockInAt && !shift.attendance?.clockOutAt && (
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openManualClock("out")}>Clock out for them</button>
+          )}
         </div>
       )}
       {ts.status === "approved" && (
         <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, marginTop: 10 }} disabled={busy} onClick={doUnapprove}>Reopen</button>
+      )}
+
+      {manualClockKind && (
+        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
+          <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 8 }}>
+            Clocking {manualClockKind} on {shift.patrolmanName}'s behalf — use this when they can't do it themselves (dead phone, no signal, etc). No GPS check runs; a note is required.
+          </div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+            <input type="datetime-local" value={manualTime} onChange={(e) => setManualTime(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+            <input value={manualNote} onChange={(e) => setManualNote(e.target.value)} placeholder="Reason (required)" style={{ ...selectStyle, fontSize: 12, flex: 1, minWidth: 180 }} />
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setManualClockKind(null)}>Cancel</button>
+            <button style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }} disabled={busy || !manualNote.trim()} onClick={doManualClock}>{busy ? "Saving…" : `Confirm clock ${manualClockKind}`}</button>
+          </div>
+        </div>
       )}
 
       {showApprove && (

@@ -49,6 +49,13 @@ export async function suggestTimesheet({ shiftId, start, end, breakMinutes, note
   return body;
 }
 
+export async function manualClockShift({ shiftId, kind, time, note }) {
+  const res = await apiFetch("/api/patrol-shifts", { method: "POST", body: JSON.stringify({ mode: "manualClock", shiftId, kind, time, note }) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Couldn't clock ${kind} for them (${res.status})`);
+  return body.shift;
+}
+
 export async function fetchAllShifts() {
   const res = await apiFetch("/api/patrol-shifts");
   const body = await res.json().catch(() => ({}));
