@@ -2466,7 +2466,6 @@ function OperatorDashboard({ session, jobs, roster, now, onOpenJob, onNavigate }
         <div style={{ display: "flex", gap: 10 }}>
           <button onClick={() => onNavigate("new")} style={primaryBtn}><Send size={13} /> New job</button>
           <button onClick={() => onNavigate("scheduled")} style={secondaryBtn}>Scheduled jobs</button>
-          <button onClick={() => onNavigate("logs")} style={secondaryBtn}>Reports</button>
         </div>
       </div>
 
@@ -2592,7 +2591,6 @@ function OperatorView({ session, jobs, accounts, sites, persistSites, zones, ros
           { id: "cancelled", label: "Cancelled jobs", icon: Ban },
           { id: "closed", label: "Closed jobs", icon: CheckCircle2 },
           { id: "roster", label: "Roster", icon: CalendarDays },
-          { id: "logs", label: "Logs & analysis", icon: BarChart3 },
         ]}
       />
       <NoticeTicker />
@@ -2608,7 +2606,6 @@ function OperatorView({ session, jobs, accounts, sites, persistSites, zones, ros
         )}
         {tab === "new" && <NewJobForm jobs={jobs} sites={sites} persistSites={persistSites} zones={zones} patrolmen={patrolmen} providers={providers} roster={roster} session={session} persist={persist} monitoringCompanies={monitoringCompanies} bureaus={bureaus} onCreated={(id) => { setTab("board"); selectJob(id); }} />}
         {tab === "roster" && <RosterView zones={zones} accounts={accounts} roster={roster} persistRoster={persistRoster} />}
-        {tab === "logs" && <Logs jobs={jobs.filter((j) => j.status !== "scheduled")} now={now} role="operator" />}
       </div>
     </div>
   );
