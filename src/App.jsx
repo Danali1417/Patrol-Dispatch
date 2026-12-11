@@ -8197,6 +8197,28 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
   );
 }
 
+// Picks the best available times to prefill a shift's edit fields —
+// clocked times if the patrolman actually clocked in/out, else the
+// rostered times — as plain "HH:MM" strings (day rollover for an
+// overnight shift is worked out separately via rosteredShiftStartEndIso).
+// Shared between a single row's initial fields and bulk-approve, so
+// one click or a whole batch both approve using the same priority the
+// old "Use clocked"/"Use rostered" buttons used.
+function isoTimeHHMM(iso) {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function defaultShiftApproval(shift, payRateRules) {
+  const ts = shift.timesheet || {};
+  let startTime = shift.startTime, endTime = shift.endTime;
+  if (shift.attendance?.clockInAt && shift.attendance?.clockOutAt) {
+    startTime = isoTimeHHMM(shift.attendance.clockInAt);
+    endTime = isoTimeHHMM(shift.attendance.clockOutAt);
+  }
+  const resolvedRule = resolveRateRule(payRateRules, { dateIso: shift.date, staffLoginName: shift.patrolmanLoginName, run: shift.region });
+  return { startTime, endTime, breakMinutes: ts.guardBreakMinutes || 0, payTemplateId: ts.payTemplateId || resolvedRule?.templateId || "" };
+}
+
 function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules, publicHolidays }) {
   const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
@@ -8207,6 +8229,9 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
   const [filterFrom, setFilterFrom] = useState(isoDateOnly(new Date(Date.now() - 14 * 86400000).toISOString()));
   const [filterTo, setFilterTo] = useState(isoDateOnly(new Date(Date.now() + 7 * 86400000).toISOString()));
   const [filterRun, setFilterRun] = useState("");
+  const [selected, setSelected] = useState(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const showToast = useToast();
 
   async function load() {
     try { setShifts(await fetchAllShifts()); setError(""); } catch (e) { setError(e.message || "Couldn't load shifts."); }
@@ -8215,9 +8240,9 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
 
   function onChanged(updated) {
     setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    setSelected((prev) => { if (!prev.has(updated.id)) return prev; const next = new Set(prev); next.delete(updated.id); return next; });
   }
 
-  const accountByLogin = new Map(accounts.map((a) => [a.loginName, a]));
   const templateById = new Map(payRateTemplates.map((t) => [t.id, t]));
 
   const filtered = (shifts || [])
@@ -8231,14 +8256,63 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
     groupByRun.get(s.region).shifts.push(s);
   }
 
+  const selectableIds = filtered.filter((s) => s.timesheet?.status !== "approved").map((s) => s.id);
+  const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
+
+  function toggleSelect(id) {
+    setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  }
+  function toggleSelectAll() {
+    setSelected(allSelected ? new Set() : new Set(selectableIds));
+  }
+
+  async function bulkApprove() {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    setBulkBusy(true);
+    let okCount = 0, failCount = 0;
+    for (const id of ids) {
+      const shift = filtered.find((s) => s.id === id);
+      if (!shift) continue;
+      const def = defaultShiftApproval(shift, payRateRules);
+      const { start, end } = rosteredShiftStartEndIso(shift.date, def.startTime, def.endTime);
+      try {
+        const updated = await reviewTimesheet({ shiftId: id, action: "approve", start, end, breakMinutes: def.breakMinutes, payTemplateId: def.payTemplateId || null });
+        setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        okCount++;
+      } catch (e) { failCount++; }
+    }
+    setSelected(new Set());
+    setBulkBusy(false);
+    showToast(failCount === 0 ? `Approved ${okCount} shift${okCount === 1 ? "" : "s"}.` : `Approved ${okCount}, ${failCount} failed — check them individually.`, failCount === 0 ? undefined : "error");
+  }
+  async function bulkReject() {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    setBulkBusy(true);
+    let okCount = 0, failCount = 0;
+    for (const id of ids) {
+      try {
+        const updated = await reviewTimesheet({ shiftId: id, action: "reject", reason: "" });
+        setShifts((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        okCount++;
+      } catch (e) { failCount++; }
+    }
+    setSelected(new Set());
+    setBulkBusy(false);
+    showToast(failCount === 0 ? `Rejected ${okCount} shift${okCount === 1 ? "" : "s"}.` : `Rejected ${okCount}, ${failCount} failed.`, failCount === 0 ? undefined : "error");
+  }
+
+  const thStyle = { textAlign: "left", padding: "8px 10px", fontSize: 10.5, fontWeight: 700, color: "var(--text-dim)", textTransform: "uppercase", letterSpacing: 0.3, borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" };
+
   return (
     <div>
       <SectionTitle icon={CalendarDays} title="Timesheets" small />
-      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14, maxWidth: 700 }}>
-        Every roster entry with a Clock-in start and end time set (Roster, or Schedule) shows up here automatically — nothing to create separately. Add or change those times from Roster if a shift is missing. Pay estimates use Pay Rates (Rate Templates + Rules) and freeze once a shift is approved.
+      <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14, maxWidth: 760 }}>
+        Every roster entry with a Clock-in start and end time set (Roster, or Schedule) shows up here automatically — nothing to create separately. Start/End/Break are editable right in the row — adjust if needed, then tap ✓ to approve; no extra confirm step. Pay estimates use Pay Rates and freeze once a shift is approved.
       </div>
 
-      <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 10, marginBottom: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
         <Field label="From" style={{ marginBottom: 0 }}><input type="date" value={filterFrom} onChange={(e) => setFilterFrom(e.target.value)} style={selectStyle} /></Field>
         <Field label="To" style={{ marginBottom: 0 }}><input type="date" value={filterTo} onChange={(e) => setFilterTo(e.target.value)} style={selectStyle} /></Field>
         <Field label="Run" style={{ marginBottom: 0 }}>
@@ -8247,6 +8321,13 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
             {zones.map((z) => <option key={z} value={z}>{z}</option>)}
           </select>
         </Field>
+        {selected.size > 0 && (
+          <div style={{ display: "flex", gap: 8, marginLeft: "auto", alignItems: "center" }}>
+            <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{selected.size} selected</div>
+            <button style={{ ...primaryBtn, padding: "6px 12px", fontSize: 11.5 }} disabled={bulkBusy} onClick={bulkApprove}>{bulkBusy ? "Working…" : "Approve selected"}</button>
+            <button style={{ ...secondaryBtn, padding: "6px 12px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }} disabled={bulkBusy} onClick={bulkReject}>Reject selected</button>
+          </div>
+        )}
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -8255,25 +8336,44 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
       ) : filtered.length === 0 ? (
         <Empty text="No rostered shifts with clock-in times set in this range." />
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
           {groups.map((g) => {
             const approvedCount = g.shifts.filter((s) => s.timesheet?.status === "approved").length;
             const approvedHours = g.shifts.reduce((sum, s) => sum + (s.timesheet?.status === "approved" ? (s.timesheet.paySnapshot?.netHours || 0) : 0), 0);
             const approvedPay = g.shifts.reduce((sum, s) => sum + (s.timesheet?.status === "approved" ? (s.timesheet.paySnapshot?.netPay || 0) : 0), 0);
             return (
               <div key={g.run || "unassigned"}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "6px 2px", borderBottom: "1px solid var(--border)", marginBottom: 8 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 700 }}>{g.run || "Unassigned"}</div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: "6px 2px", marginBottom: 6 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{g.run || "Unassigned"}</div>
                   <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Approved {approvedCount} of {g.shifts.length} · {approvedHours.toFixed(2)} h · ${approvedPay.toFixed(2)} est.</div>
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {g.shifts.map((s) => (
-                    <ShiftReviewRow
-                      key={s.id} shift={s} onChanged={onChanged}
-                      account={accountByLogin.get(s.patrolmanLoginName)}
-                      payRateTemplates={payRateTemplates} payRateRules={payRateRules} publicHolidays={publicHolidays} templateById={templateById}
-                    />
-                  ))}
+                <div style={{ overflowX: "auto", border: "1px solid var(--border)", borderRadius: 10 }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 940 }}>
+                    <thead>
+                      <tr>
+                        <th style={{ ...thStyle, width: 28 }}><input type="checkbox" checked={allSelected} onChange={toggleSelectAll} title="Select all not yet approved" /></th>
+                        <th style={thStyle}>Date</th>
+                        <th style={thStyle}>Staff</th>
+                        <th style={{ ...thStyle, minWidth: 190 }}>Rostered / Clock</th>
+                        <th style={thStyle}>Start</th>
+                        <th style={thStyle}>End</th>
+                        <th style={thStyle}>Break</th>
+                        <th style={thStyle}>Hours</th>
+                        <th style={{ ...thStyle, minWidth: 150 }}>Pay</th>
+                        <th style={{ ...thStyle, minWidth: 120 }}>Notes</th>
+                        <th style={thStyle}>Approve</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {g.shifts.map((s) => (
+                        <ShiftReviewRow
+                          key={s.id} shift={s} onChanged={onChanged}
+                          payRateTemplates={payRateTemplates} payRateRules={payRateRules} publicHolidays={publicHolidays} templateById={templateById}
+                          selected={selected.has(s.id)} onToggleSelect={() => toggleSelect(s.id)}
+                        />
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             );
@@ -8284,18 +8384,19 @@ function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules
   );
 }
 
-const TIMESHEET_STATUS_META = {
-  open: { label: "Awaiting review", color: "var(--warn)" },
-  approved: { label: "Approved", color: "var(--ok)" },
-  rejected: { label: "Rejected", color: "var(--breach)" },
-};
+function ShiftReviewRow({ shift, onChanged, payRateTemplates, payRateRules, publicHolidays, templateById, selected, onToggleSelect }) {
+  const ts = shift.timesheet || {};
+  const approved = ts.status === "approved";
+  const rejected = ts.status === "rejected";
+  const failedAttempts = (shift.clockAttempts || []).filter((a) => a.result !== "ok");
+  const resolvedRule = resolveRateRule(payRateRules, { dateIso: shift.date, staffLoginName: shift.patrolmanLoginName, run: shift.region });
+  const resolvedTemplateId = resolvedRule?.templateId || "";
+  const def = defaultShiftApproval(shift, payRateRules);
 
-function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRules, publicHolidays, templateById }) {
-  const [showApprove, setShowApprove] = useState(false);
-  const [approveStart, setApproveStart] = useState("");
-  const [approveEnd, setApproveEnd] = useState("");
-  const [approveBreak, setApproveBreak] = useState(0);
-  const [approveTemplateId, setApproveTemplateId] = useState("");
+  const [startTime, setStartTime] = useState(approved ? isoTimeHHMM(ts.approvedStart) : def.startTime);
+  const [endTime, setEndTime] = useState(approved ? isoTimeHHMM(ts.approvedEnd) : def.endTime);
+  const [breakMinutes, setBreakMinutes] = useState(approved ? (ts.approvedBreakMinutes || 0) : def.breakMinutes);
+  const [templateId, setTemplateId] = useState(ts.payTemplateId || def.payTemplateId || resolvedTemplateId);
   const [showReject, setShowReject] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [manualClockKind, setManualClockKind] = useState(null); // null | "in" | "out"
@@ -8304,32 +8405,30 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
   const [busy, setBusy] = useState(false);
   const showToast = useToast();
 
-  const ts = shift.timesheet || {};
-  const { start: rosteredStart, end: rosteredEnd } = rosteredShiftStartEndIso(shift.date, shift.startTime, shift.endTime);
-  const statusMeta = TIMESHEET_STATUS_META[ts.status || "open"];
-  const failedAttempts = (shift.clockAttempts || []).filter((a) => a.result !== "ok");
-
-  const resolvedRule = resolveRateRule(payRateRules, { dateIso: shift.date, staffLoginName: shift.patrolmanLoginName, run: shift.region });
-  const resolvedTemplateId = resolvedRule?.templateId || "";
-
-  function openApprove(prefillStart, prefillEnd) {
-    setApproveStart(toLocalInputValue(prefillStart));
-    setApproveEnd(toLocalInputValue(prefillEnd));
-    setApproveBreak(ts.guardBreakMinutes || 0);
-    setApproveTemplateId(ts.payTemplateId || resolvedTemplateId);
-    setShowReject(false);
-    setShowApprove(true);
-  }
-
-  const previewTemplate = templateById.get(approveTemplateId) || null;
-  const preview = showApprove && approveStart && approveEnd
-    ? computeShiftPay({ start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: Number(approveBreak) || 0 }, previewTemplate, publicHolidays)
+  const { start: editStart, end: editEnd } = rosteredShiftStartEndIso(shift.date, startTime, endTime);
+  const previewTemplate = templateById.get(templateId) || null;
+  const preview = (!approved && startTime && endTime)
+    ? computeShiftPay({ start: editStart, end: editEnd, breakMinutes: Number(breakMinutes) || 0 }, previewTemplate, publicHolidays)
     : null;
+  const displayHours = approved ? ts.paySnapshot?.netHours : preview?.netHours;
+  const displayPay = approved ? ts.paySnapshot?.netPay : preview?.netPay;
+
+  function useSource(src) {
+    if (src === "rostered") { setStartTime(shift.startTime); setEndTime(shift.endTime); }
+    else if (src === "clocked" && shift.attendance?.clockInAt && shift.attendance?.clockOutAt) {
+      setStartTime(isoTimeHHMM(shift.attendance.clockInAt)); setEndTime(isoTimeHHMM(shift.attendance.clockOutAt));
+    } else if (src === "suggested" && ts.guardStart) {
+      setStartTime(isoTimeHHMM(ts.guardStart)); setEndTime(isoTimeHHMM(ts.guardEnd)); setBreakMinutes(ts.guardBreakMinutes || 0);
+    }
+  }
+  const matchesRostered = startTime === shift.startTime && endTime === shift.endTime;
+  const matchesClocked = !!(shift.attendance?.clockInAt && shift.attendance?.clockOutAt && startTime === isoTimeHHMM(shift.attendance.clockInAt) && endTime === isoTimeHHMM(shift.attendance.clockOutAt));
+
   async function doApprove() {
     setBusy(true);
     try {
-      const updated = await reviewTimesheet({ shiftId: shift.id, action: "approve", start: fromLocalInputValue(approveStart), end: fromLocalInputValue(approveEnd), breakMinutes: approveBreak, payTemplateId: approveTemplateId || null });
-      onChanged(updated); setShowApprove(false); showToast("Approved.");
+      const updated = await reviewTimesheet({ shiftId: shift.id, action: "approve", start: editStart, end: editEnd, breakMinutes: Number(breakMinutes) || 0, payTemplateId: templateId || null });
+      onChanged(updated); showToast("Approved.");
     } catch (e) { showToast(e.message || "Couldn't approve.", "error"); }
     setBusy(false);
   }
@@ -8349,7 +8448,6 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
     } catch (e) { showToast(e.message || "Couldn't reopen.", "error"); }
     setBusy(false);
   }
-
   function openManualClock(kind) {
     setManualTime(toLocalInputValue(new Date().toISOString()));
     setManualNote("");
@@ -8365,111 +8463,101 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
     setBusy(false);
   }
 
+  const tdStyle = { padding: "8px 10px", borderBottom: "1px solid var(--border)", verticalAlign: "top" };
+  const tinyBtn = { ...secondaryBtn, padding: "1px 6px", fontSize: 10, marginLeft: 6 };
+  const rowDate = new Date(`${shift.date}T00:00:00`);
+
   return (
-    <div style={{ padding: "12px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <div style={{ flex: 1, minWidth: 180 }}>
-          <div style={{ fontWeight: 700, fontSize: 13 }}>{shift.patrolmanName} · {shift.siteName}</div>
-          <div style={{ fontSize: 11, color: "var(--text-dim)" }}>{shift.date} · Rostered {shift.startTime}–{shift.endTime} · {shift.confirmation}</div>
-        </div>
-        {ts.status === "approved" && ts.paySnapshot && (
-          <div style={{ fontSize: 12.5, textAlign: "right", flexShrink: 0 }}>
-            <div style={{ fontWeight: 700 }}>${ts.paySnapshot.netPay.toFixed(2)}</div>
-            <div style={{ fontSize: 10.5, color: "var(--text-dim)" }}>{ts.paySnapshot.netHours.toFixed(2)} h · {ts.paySnapshot.templateName}</div>
-          </div>
-        )}
-        <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: statusMeta.color, border: `1px solid ${statusMeta.color}55`, background: `${statusMeta.color}18`, padding: "3px 8px", borderRadius: 20, flexShrink: 0 }}>{statusMeta.label}</span>
-      </div>
-
-      <div style={{ marginTop: 10, fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
-        {shift.attendance?.clockInAt ? (
+    <>
+      <tr style={approved ? { background: "var(--panel-alt)" } : rejected ? { background: "#FEF2F2" } : undefined}>
+        <td style={tdStyle}><input type="checkbox" checked={selected} disabled={approved} onChange={onToggleSelect} /></td>
+        <td style={tdStyle}>{rowDate.toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" })}</td>
+        <td style={tdStyle}>
+          <div style={{ fontWeight: 700 }}>{shift.patrolmanName}</div>
+          <div style={{ fontSize: 10.5, color: "var(--text-dim)" }}>{shift.confirmation}</div>
+        </td>
+        <td style={{ ...tdStyle, fontSize: 11 }}>
           <div>
-            Clocked: {fmtDateTime(shift.attendance.clockInAt)} – {shift.attendance.clockOutAt ? fmtDateTime(shift.attendance.clockOutAt) : "still on shift"}
-            {shift.attendance.clockInMethod === "manual" && <span style={{ color: "var(--warn)" }}> · clocked in by Control Room</span>}
-            {shift.attendance.clockOutMethod === "manual" && <span style={{ color: "var(--warn)" }}> · clocked out by Control Room</span>}
-            {shift.attendance.clockOutOffSite && <span style={{ color: "var(--warn)" }}> · clocked out {shift.attendance.clockOutDistanceM}m from site</span>}
-            {shift.attendance.clockInNote && <div style={{ color: "var(--text-dim)" }}>Clock-in note: "{shift.attendance.clockInNote}"</div>}
-            {shift.attendance.clockOutNote && <div style={{ color: "var(--text-dim)" }}>Clock-out note: "{shift.attendance.clockOutNote}"</div>}
+            📋 {shift.startTime}–{shift.endTime}
+            {matchesRostered ? <span style={{ color: "var(--ok)", fontSize: 10, marginLeft: 6 }}>✓ in use</span> : !approved && <button style={tinyBtn} onClick={() => useSource("rostered")}>▶ use</button>}
           </div>
-        ) : (
-          <div style={{ color: "var(--text-dim)" }}>Not clocked in yet.</div>
-        )}
-        {ts.guardStart && <div>Patrolman suggested: {fmtDateTime(ts.guardStart)} – {fmtDateTime(ts.guardEnd)} — "{ts.guardNote}"</div>}
-        {ts.status === "approved" && <div style={{ color: "var(--ok)" }}>Approved: {fmtDateTime(ts.approvedStart)} – {fmtDateTime(ts.approvedEnd)} by {ts.approvedBy}</div>}
-        {ts.status === "rejected" && <div style={{ color: "var(--breach)" }}>Rejected by {ts.approvedBy}{ts.rejectReason ? ` — ${ts.rejectReason}` : ""}</div>}
-        {failedAttempts.length > 0 && <div style={{ color: "var(--warn)" }}>Failed clock attempts: {failedAttempts.map((a) => a.result).join("; ")}</div>}
-      </div>
-
-      {ts.status !== "approved" && (
-        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-          <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(rosteredStart, rosteredEnd)}>Use rostered</button>
-          {shift.attendance?.clockInAt && (
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(shift.attendance.clockInAt, shift.attendance.clockOutAt || rosteredEnd)}>Use clocked</button>
+          {shift.attendance?.clockInAt ? (
+            <div style={{ marginTop: 3 }}>
+              🕒 {fmtTime(shift.attendance.clockInAt)}–{shift.attendance.clockOutAt ? fmtTime(shift.attendance.clockOutAt) : "…"}
+              {shift.attendance.clockInMethod === "manual" && <span title="Clocked in by Control Room" style={{ color: "var(--warn)" }}> (CR)</span>}
+              {matchesClocked ? <span style={{ color: "var(--ok)", fontSize: 10, marginLeft: 6 }}>✓ in use</span> : (!approved && shift.attendance.clockOutAt && <button style={tinyBtn} onClick={() => useSource("clocked")}>▶ use</button>)}
+            </div>
+          ) : (
+            <div style={{ marginTop: 3, color: "var(--text-dim)" }}>Not clocked in yet.</div>
           )}
-          {ts.guardStart && <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openApprove(ts.guardStart, ts.guardEnd)}>Use suggested</button>}
-          <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, color: "var(--breach)", borderColor: "var(--breach)" }} onClick={() => { setShowApprove(false); setShowReject((v) => !v); }}>Reject</button>
-          {!shift.attendance?.clockInAt && (
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openManualClock("in")}>Clock in for them</button>
+          {ts.guardStart && (
+            <div style={{ marginTop: 3 }}>
+              Suggested: {fmtTime(ts.guardStart)}–{fmtTime(ts.guardEnd)}
+              {!approved && <button style={tinyBtn} onClick={() => useSource("suggested")}>▶ use</button>}
+            </div>
           )}
-          {shift.attendance?.clockInAt && !shift.attendance?.clockOutAt && (
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => openManualClock("out")}>Clock out for them</button>
+          {failedAttempts.length > 0 && <div style={{ marginTop: 3, color: "var(--warn)" }}>{failedAttempts.length} failed attempt{failedAttempts.length === 1 ? "" : "s"}</div>}
+          <div style={{ marginTop: 3, color: approved ? "var(--ok)" : rejected ? "var(--breach)" : "var(--warn)" }}>
+            {approved ? `Approved by ${ts.approvedBy}` : rejected ? `Rejected${ts.rejectReason ? `: ${ts.rejectReason}` : ""}` : "Not approved yet"}
+          </div>
+        </td>
+        <td style={tdStyle}><Time24Input value={startTime} onChange={(e) => setStartTime(e.target.value)} disabled={approved} style={{ ...selectStyle, width: 64, fontSize: 12, padding: "4px 6px" }} /></td>
+        <td style={tdStyle}><Time24Input value={endTime} onChange={(e) => setEndTime(e.target.value)} disabled={approved} style={{ ...selectStyle, width: 64, fontSize: 12, padding: "4px 6px" }} /></td>
+        <td style={tdStyle}><input type="number" min={0} value={breakMinutes} disabled={approved} onChange={(e) => setBreakMinutes(Number(e.target.value))} style={{ ...selectStyle, width: 56, fontSize: 12, padding: "4px 6px" }} /></td>
+        <td style={{ ...tdStyle, fontWeight: 700 }}>{displayHours != null ? displayHours.toFixed(2) : "—"}</td>
+        <td style={tdStyle}>
+          <select value={templateId} disabled={approved} onChange={(e) => setTemplateId(e.target.value)} style={{ ...selectStyle, fontSize: 11, width: 140, marginBottom: 3 }}>
+            <option value="">No rate template</option>
+            {payRateTemplates.map((t) => <option key={t.id} value={t.id}>{t.name}{t.id === resolvedTemplateId ? " ★" : ""}</option>)}
+          </select>
+          <div style={{ fontWeight: 700 }}>{displayPay != null ? `$${displayPay.toFixed(2)}` : "—"}</div>
+        </td>
+        <td style={{ ...tdStyle, fontSize: 11, maxWidth: 160 }}>
+          {shift.attendance?.clockInNote && <div>In: "{shift.attendance.clockInNote}"</div>}
+          {shift.attendance?.clockOutNote && <div>Out: "{shift.attendance.clockOutNote}"</div>}
+          {ts.guardNote && <div>Guard: "{ts.guardNote}"</div>}
+          {!shift.attendance?.clockInNote && !shift.attendance?.clockOutNote && !ts.guardNote && <span style={{ color: "var(--text-dim)" }}>—</span>}
+        </td>
+        <td style={tdStyle}>
+          {approved ? (
+            <button style={{ ...secondaryBtn, padding: "4px 8px", fontSize: 11 }} disabled={busy} onClick={doUnapprove}>Reopen</button>
+          ) : (
+            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+              <button title="Approve with the times shown" style={{ ...primaryBtn, padding: "4px 9px", fontSize: 13, lineHeight: 1 }} disabled={busy || !startTime || !endTime} onClick={doApprove}>✓</button>
+              <button title="Reject" style={{ ...secondaryBtn, padding: "4px 9px", fontSize: 13, lineHeight: 1, color: "var(--breach)", borderColor: "var(--breach)" }} disabled={busy} onClick={() => setShowReject((v) => !v)}>⊘</button>
+              {!shift.attendance?.clockInAt && <button style={{ ...secondaryBtn, padding: "4px 8px", fontSize: 10.5 }} onClick={() => openManualClock("in")}>Clock in</button>}
+              {shift.attendance?.clockInAt && !shift.attendance?.clockOutAt && <button style={{ ...secondaryBtn, padding: "4px 8px", fontSize: 10.5 }} onClick={() => openManualClock("out")}>Clock out</button>}
+            </div>
           )}
-        </div>
-      )}
-      {ts.status === "approved" && (
-        <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5, marginTop: 10 }} disabled={busy} onClick={doUnapprove}>Reopen</button>
-      )}
-
-      {manualClockKind && (
-        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
-          <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 8 }}>
-            Clocking {manualClockKind} on {shift.patrolmanName}'s behalf — use this when they can't do it themselves (dead phone, no signal, etc). No GPS check runs; a note is required.
-          </div>
-          <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
-            <input type="datetime-local" value={manualTime} onChange={(e) => setManualTime(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
-            <input value={manualNote} onChange={(e) => setManualNote(e.target.value)} placeholder="Reason (required)" style={{ ...selectStyle, fontSize: 12, flex: 1, minWidth: 180 }} />
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setManualClockKind(null)}>Cancel</button>
-            <button style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }} disabled={busy || !manualNote.trim()} onClick={doManualClock}>{busy ? "Saving…" : `Confirm clock ${manualClockKind}`}</button>
-          </div>
-        </div>
-      )}
-
-      {showApprove && (
-        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
-          <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
-            <input type="datetime-local" value={approveStart} onChange={(e) => setApproveStart(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
-            <input type="datetime-local" value={approveEnd} onChange={(e) => setApproveEnd(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
-            <input type="number" min={0} value={approveBreak} onChange={(e) => setApproveBreak(Number(e.target.value))} placeholder="Break (min)" style={{ ...selectStyle, fontSize: 12, width: 110 }} />
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8, flexWrap: "wrap" }}>
-            <select value={approveTemplateId} onChange={(e) => setApproveTemplateId(e.target.value)} style={{ ...selectStyle, fontSize: 12, width: 180 }}>
-              <option value="">No rate template</option>
-              {payRateTemplates.map((t) => <option key={t.id} value={t.id}>{t.name}{t.id === resolvedTemplateId ? " (resolved)" : ""}</option>)}
-            </select>
-            {preview && (
-              <div style={{ fontSize: 12 }}>
-                <b>${preview.netPay.toFixed(2)}</b> est. · {preview.netHours.toFixed(2)} h
-              </div>
-            )}
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowApprove(false)}>Cancel</button>
-            <button style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }} disabled={busy} onClick={doApprove}>{busy ? "Saving…" : "Confirm approve"}</button>
-          </div>
-        </div>
-      )}
+        </td>
+      </tr>
       {showReject && (
-        <div style={{ marginTop: 10, padding: 10, borderRadius: 7, border: "1px solid var(--breach)", background: "#FEF2F2" }}>
-          <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="Reason (optional)" style={{ ...selectStyle, fontSize: 12, marginBottom: 8 }} />
-          <div style={{ display: "flex", gap: 8 }}>
-            <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowReject(false)}>Cancel</button>
-            <button style={{ ...primaryBtn, background: "var(--breach)", padding: "5px 10px", fontSize: 11.5 }} disabled={busy} onClick={doReject}>{busy ? "Saving…" : "Confirm reject"}</button>
-          </div>
-        </div>
+        <tr>
+          <td colSpan={11} style={{ ...tdStyle, background: "#FEF2F2" }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="Reason (optional)" style={{ ...selectStyle, fontSize: 12, flex: 1, maxWidth: 320 }} />
+              <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setShowReject(false)}>Cancel</button>
+              <button style={{ ...primaryBtn, background: "var(--breach)", padding: "5px 10px", fontSize: 11.5 }} disabled={busy} onClick={doReject}>{busy ? "Saving…" : "Confirm reject"}</button>
+            </div>
+          </td>
+        </tr>
       )}
-    </div>
+      {manualClockKind && (
+        <tr>
+          <td colSpan={11} style={{ ...tdStyle, background: "var(--panel-alt)" }}>
+            <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 8 }}>
+              Clocking {manualClockKind} on {shift.patrolmanName}'s behalf — use this when they can't do it themselves (dead phone, no signal, etc). No GPS check runs; a note is required.
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input type="datetime-local" value={manualTime} onChange={(e) => setManualTime(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+              <input value={manualNote} onChange={(e) => setManualNote(e.target.value)} placeholder="Reason (required)" style={{ ...selectStyle, fontSize: 12, flex: 1, minWidth: 180 }} />
+              <button style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }} onClick={() => setManualClockKind(null)}>Cancel</button>
+              <button style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }} disabled={busy || !manualNote.trim()} onClick={doManualClock}>{busy ? "Saving…" : `Confirm clock ${manualClockKind}`}</button>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }
 
