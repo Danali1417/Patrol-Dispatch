@@ -25,7 +25,6 @@ import { reverseGeocode, fetchStaticMap, forwardGeocode } from "./geocode.js";
 import { fetchJobPhotos, persistJobPhotos, uploadOriginalPhoto, fetchOriginalPhotoUrl } from "./jobPhotos.js";
 import { loadJobDraft, saveJobDraft, clearJobDraft } from "./jobDraft.js";
 import { submitIncidentReport, fetchIncidentReports, reviewIncidentReport } from "./incidentReports.js";
-import { fetchTimesheetSummary } from "./timesheets.js";
 import {
   fetchMyShifts, respondToShift, clockShift, suggestTimesheet,
   fetchAllShifts, reviewTimesheet, manualClockShift,
@@ -8498,7 +8497,6 @@ function makePayAdjustmentId() {
 // Client billing/invoicing is explicitly out of scope for this round.
 function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments, payPeriodStatus, persistPayPeriodStatus }) {
   const [offset, setOffset] = useState(0);
-  const [summary, setSummary] = useState(null);
   const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
   const [expandedLoginName, setExpandedLoginName] = useState(null);
@@ -8510,42 +8508,24 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
 
   useEffect(() => {
     let cancelled = false;
-    setSummary(null);
-    setError("");
-    fetchTimesheetSummary(periodStart, periodEnd)
-      .then((data) => { if (!cancelled) setSummary(data); })
-      .catch((e) => { if (!cancelled) setError(e.message || "Couldn't load pay sheet data."); });
-    return () => { cancelled = true; };
-  }, [periodStart, periodEnd]);
-
-  // Approved rostered-shift hours count toward pay too, alongside
-  // job-attendance hours — a patrolman can have both in the same period
-  // (an alarm-response shift one night, a rostered site shift another).
-  useEffect(() => {
-    let cancelled = false;
-    fetchAllShifts().then((data) => { if (!cancelled) setShifts(data); }).catch(() => { if (!cancelled) setShifts([]); });
+    fetchAllShifts()
+      .then((data) => { if (!cancelled) setShifts(data); })
+      .catch((e) => { if (!cancelled) { setShifts([]); setError(e.message || "Couldn't load pay sheet data."); } });
     return () => { cancelled = true; };
   }, []);
 
   const patrolmen = accounts.filter((a) => a.role === "patrolman");
-  const byLogin = {};
-  (summary || []).forEach((p) => { byLogin[p.loginName] = p; });
   const periodAdjustments = payAdjustments.filter((a) => a.date >= periodStart && a.date <= periodEnd);
   const approvedShiftsInPeriod = (shifts || []).filter((s) => s.timesheet?.status === "approved" && s.date >= periodStart && s.date <= periodEnd);
 
   const rows = patrolmen.map((p) => {
-    // Job-attendance (alarm-response) hours are shown for activity
-    // context only — the guard is paid for their rostered shift, not
-    // per alarm response, so these never factor into pay.
-    const hoursData = byLogin[p.loginName];
-    const jobHours = hoursData?.hours || 0;
-
-    // Shift pay is never recomputed here — it's whatever amount was
-    // frozen into paySnapshot at approval time (see api/patrol-shifts.js),
+    // Pay is never recomputed here — it's whatever amount was frozen
+    // into paySnapshot at approval time (see api/patrol-shifts.js),
     // using Pay Rates at the moment Dan approved it, so a later Rate
     // Rule/Template edit can't retroactively change pay someone's
     // already been paid for. A shift with no approved timesheet simply
-    // contributes nothing — there's no separate "response rate" fallback.
+    // contributes nothing — there's no separate "response rate" fallback,
+    // and alarm-response jobs don't appear here at all.
     const patrolmanShifts = approvedShiftsInPeriod.filter((s) => s.patrolmanLoginName === p.loginName);
     const shiftHours = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netHours || 0), 0);
     const shiftPay = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netPay || 0), 0);
@@ -8558,7 +8538,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
     const finalPay = Math.round((payAmount + netAdjustments) * 100) / 100;
     const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
     const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
-    return { account: p, hours, jobHours, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+    return { account: p, hours, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
   });
 
   async function togglePaid(row) {
@@ -8598,11 +8578,11 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
       </div>
 
       <div style={{ padding: "10px 14px", borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)", fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
-        Pay comes entirely from approved rostered shifts in Timesheets, using Pay Rates (frozen at the amount approved — a later rate change never retroactively alters it). Alarm-response jobs are shown for activity only — a patrolman is paid for their shift, not per response, so job hours never add to the total below.
+        Pay comes entirely from approved rostered shifts in Timesheets, using Pay Rates (frozen at the amount approved — a later rate change never retroactively alters it). Alarm-response jobs aren't shown here at all — a patrolman is paid for their shift, not per response.
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
-      {summary === null && !error ? (
+      {shifts === null && !error ? (
         <Empty text="Loading…" />
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 24 }}>
@@ -8615,7 +8595,6 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                     <div style={{ fontSize: 13, fontWeight: 700 }}>{r.account.displayName || r.account.loginName}</div>
                     <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
                       {r.shifts.length} shift{r.shifts.length === 1 ? "" : "s"} · {r.hours.toFixed(2)} paid hrs
-                      {r.jobs.length > 0 && <span> · {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"} (not paid separately)</span>}
                       {!r.hasBankDetails && <span style={{ color: "var(--warn)" }}> · No bank details</span>}
                       {r.unratedShifts > 0 && <span style={{ color: "var(--warn)" }}> · {r.unratedShifts} shift{r.unratedShifts === 1 ? "" : "s"} with no Pay Rate resolved</span>}
                     </div>
@@ -8639,28 +8618,9 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                 </div>
                 {expanded && (
                   <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-                    {r.jobs.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--text-dim)" }}>No completed jobs with attendance times in this period.</div>
-                    ) : (
-                      <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse" }}>
-                        <thead>
-                          <tr style={{ color: "var(--text-dim)", textAlign: "left" }}>
-                            <th style={{ padding: "3px 6px" }}>Job</th><th>Site</th><th>Onsite</th><th>Offsite</th><th style={{ textAlign: "right" }}>Hours</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {r.jobs.map((j, i) => (
-                            <tr key={i}>
-                              <td style={{ padding: "3px 6px" }}>{j.jobNumber}</td>
-                              <td>{j.siteName}</td>
-                              <td>{fmtDateTime(j.onsiteTime)}</td>
-                              <td>{fmtDateTime(j.offsiteTime)}</td>
-                              <td style={{ textAlign: "right" }}>{j.hours.toFixed(2)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
+                    {r.shifts.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--text-dim)" }}>No approved shifts in this period.</div>
+                    ) : null}
                     {r.shifts.length > 0 && (
                       <table style={{ width: "100%", fontSize: 11.5, borderCollapse: "collapse", marginTop: 8 }}>
                         <thead>
