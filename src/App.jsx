@@ -8510,30 +8510,31 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
   const approvedShiftsInPeriod = (shifts || []).filter((s) => s.timesheet?.status === "approved" && s.date >= periodStart && s.date <= periodEnd);
 
   const rows = patrolmen.map((p) => {
+    // Job-attendance (alarm-response) hours are shown for activity
+    // context only — the guard is paid for their rostered shift, not
+    // per alarm response, so these never factor into pay.
     const hoursData = byLogin[p.loginName];
     const jobHours = hoursData?.hours || 0;
-    const rate = p.payRate != null && p.payRate !== "" ? Number(p.payRate) : null;
-    const jobPay = rate != null ? Math.round(jobHours * rate * 100) / 100 : null;
 
-    // Rostered-shift pay is never recomputed here — it's whatever
-    // amount was frozen into paySnapshot at approval time (see
-    // api/patrol-shifts.js), using Pay Rates at the moment Dan approved
-    // it, so a later Rate Rule/Template edit can't retroactively change
-    // pay someone's already been paid for.
+    // Shift pay is never recomputed here — it's whatever amount was
+    // frozen into paySnapshot at approval time (see api/patrol-shifts.js),
+    // using Pay Rates at the moment Dan approved it, so a later Rate
+    // Rule/Template edit can't retroactively change pay someone's
+    // already been paid for. A shift with no approved timesheet simply
+    // contributes nothing — there's no separate "response rate" fallback.
     const patrolmanShifts = approvedShiftsInPeriod.filter((s) => s.patrolmanLoginName === p.loginName);
     const shiftHours = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netHours || 0), 0);
     const shiftPay = patrolmanShifts.reduce((sum, s) => sum + (s.timesheet.paySnapshot?.netPay || 0), 0);
     const unratedShifts = patrolmanShifts.filter((s) => !s.timesheet.paySnapshot).length;
 
-    const hours = Math.round((jobHours + shiftHours) * 100) / 100;
-    const jobPayKnown = jobHours === 0 || rate != null;
-    const payAmount = jobPayKnown ? Math.round(((jobPay || 0) + shiftPay) * 100) / 100 : null;
+    const hours = Math.round(shiftHours * 100) / 100;
+    const payAmount = Math.round(shiftPay * 100) / 100;
     const adjustmentsForP = periodAdjustments.filter((a) => a.patrolmanLoginName === p.loginName);
     const netAdjustments = adjustmentsForP.reduce((sum, a) => sum + (a.type === "addition" ? a.amount : -a.amount), 0);
-    const finalPay = payAmount != null ? Math.round((payAmount + netAdjustments) * 100) / 100 : null;
+    const finalPay = Math.round((payAmount + netAdjustments) * 100) / 100;
     const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
     const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
-    return { account: p, hours, jobHours, jobPay, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+    return { account: p, hours, jobHours, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
   });
 
   async function togglePaid(row) {
@@ -8542,14 +8543,14 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
   }
 
   function exportCsv() {
-    const header = ["Patrolman", "Bank Name", "Account Name", "BSB", "Account Number", "Hours", "Pay Rate", "Pay Amount", "Adjustments", "Final Pay", "Paid"];
+    const header = ["Patrolman", "Bank Name", "Account Name", "BSB", "Account Number", "Shift Hours", "Pay Amount", "Adjustments", "Final Pay", "Paid"];
     const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
     const lines = [header.map(esc).join(",")];
     rows.forEach((r) => {
       lines.push([
         r.account.displayName || r.account.loginName, r.account.bankName || "", r.account.bankAccountName || "", r.account.bsb || "", r.account.bankAccountNumber || "",
-        r.hours.toFixed(2), r.rate != null ? r.rate.toFixed(2) : "", r.payAmount != null ? r.payAmount.toFixed(2) : "",
-        r.netAdjustments.toFixed(2), r.finalPay != null ? r.finalPay.toFixed(2) : "", r.paid ? "Yes" : "No",
+        r.hours.toFixed(2), r.payAmount.toFixed(2),
+        r.netAdjustments.toFixed(2), r.finalPay.toFixed(2), r.paid ? "Yes" : "No",
       ].map(esc).join(","));
     });
     const blob = new Blob([lines.join("\n")], { type: "text/csv" });
@@ -8573,7 +8574,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
       </div>
 
       <div style={{ padding: "10px 14px", borderRadius: 8, background: "var(--panel-alt)", border: "1px solid var(--border)", fontSize: 12, color: "var(--text-dim)", marginBottom: 16 }}>
-        Hours combine real onsite/offsite times on dispatched jobs (paid at the patrolman's flat rate — set from Staff) with approved rostered shifts from Timesheets (paid per Pay Rates, frozen at the amount approved — a later rate change never retroactively alters it).
+        Pay comes entirely from approved rostered shifts in Timesheets, using Pay Rates (frozen at the amount approved — a later rate change never retroactively alters it). Alarm-response jobs are shown for activity only — a patrolman is paid for their shift, not per response, so job hours never add to the total below.
       </div>
 
       {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
@@ -8589,24 +8590,22 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                   <div style={{ flex: 1, minWidth: 160 }}>
                     <div style={{ fontSize: 13, fontWeight: 700 }}>{r.account.displayName || r.account.loginName}</div>
                     <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                      {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"}{r.shifts.length > 0 ? ` · ${r.shifts.length} shift${r.shifts.length === 1 ? "" : "s"}` : ""} · {r.hours.toFixed(2)} hrs
+                      {r.shifts.length} shift{r.shifts.length === 1 ? "" : "s"} · {r.hours.toFixed(2)} paid hrs
+                      {r.jobs.length > 0 && <span> · {r.jobs.length} job{r.jobs.length === 1 ? "" : "s"} (not paid separately)</span>}
                       {!r.hasBankDetails && <span style={{ color: "var(--warn)" }}> · No bank details</span>}
-                      {r.jobHours > 0 && r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
                       {r.unratedShifts > 0 && <span style={{ color: "var(--warn)" }}> · {r.unratedShifts} shift{r.unratedShifts === 1 ? "" : "s"} with no Pay Rate resolved</span>}
                     </div>
-                    {(r.jobHours > 0 || r.shiftHours > 0) && (
+                    {r.shiftHours > 0 && (
                       <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginTop: 2 }}>
-                        {r.jobHours > 0 && <span>{r.jobHours.toFixed(2)}h job{r.rate != null ? ` @ $${r.rate.toFixed(2)}/hr = $${(r.jobPay ?? 0).toFixed(2)}` : " (no flat rate set)"}</span>}
-                        {r.jobHours > 0 && r.shiftHours > 0 && <span> + </span>}
-                        {r.shiftHours > 0 && <span>{r.shiftHours.toFixed(2)}h shift (Pay Rates) = ${r.shiftPay.toFixed(2)}</span>}
+                        {r.shiftHours.toFixed(2)}h shift @ Pay Rates = ${r.shiftPay.toFixed(2)}
                       </div>
                     )}
                   </div>
-                  <div style={{ fontSize: 12.5, width: 85, textAlign: "right" }}>{r.payAmount != null ? `$${r.payAmount.toFixed(2)}` : "—"}</div>
+                  <div style={{ fontSize: 12.5, width: 85, textAlign: "right" }}>${r.payAmount.toFixed(2)}</div>
                   <div style={{ fontSize: 11.5, color: r.netAdjustments === 0 ? "var(--text-dim)" : (r.netAdjustments > 0 ? "var(--ok)" : "var(--breach)"), width: 75, textAlign: "right" }}>
                     {r.netAdjustments !== 0 ? `${r.netAdjustments > 0 ? "+" : ""}$${r.netAdjustments.toFixed(2)}` : ""}
                   </div>
-                  <div style={{ fontSize: 13.5, fontWeight: 700, width: 95, textAlign: "right" }}>{r.finalPay != null ? `$${r.finalPay.toFixed(2)}` : "—"}</div>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, width: 95, textAlign: "right" }}>${r.finalPay.toFixed(2)}</div>
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer", flexShrink: 0 }}>
                     <input type="checkbox" checked={r.paid} onChange={() => togglePaid(r)} /> Paid
                   </label>
@@ -10748,7 +10747,6 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
   const [editingLicence, setEditingLicence] = useState(false);
   const [newLicence, setNewLicence] = useState(account.securityLicenceNumber || "");
   const [editingPay, setEditingPay] = useState(false);
-  const [payRate, setPayRate] = useState(account.payRate ?? "");
   const [bankName, setBankName] = useState(account.bankName || "");
   const [bankAccountName, setBankAccountName] = useState(account.bankAccountName || "");
   const [bsb, setBsb] = useState(account.bsb || "");
@@ -10831,11 +10829,11 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
         {account.role === "patrolman" && (
           <button
             onClick={() => {
-              setPayRate(account.payRate ?? ""); setBankName(account.bankName || ""); setBankAccountName(account.bankAccountName || "");
+              setBankName(account.bankName || ""); setBankAccountName(account.bankAccountName || "");
               setBsb(account.bsb || ""); setBankAccountNumber(account.bankAccountNumber || "");
               setEditingPay((v) => !v);
             }}
-            title="Edit pay rate & bank details"
+            title="Edit bank details"
             style={iconBtn}
           >
             <Landmark size={13} />
@@ -10897,23 +10895,19 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
       {editingPay && (
         <div style={{ marginTop: 8, padding: 10, borderRadius: 7, background: "var(--panel-alt)", border: "1px solid var(--border)" }}>
           <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 8 }}>
-            This flat rate pays alarm-response job hours only. Rostered shift hours (Timesheets) are paid through Pay Rates instead, which supports day/night/weekend/holiday tiers.
+            Bank details for paying approved shift hours — pay itself is worked out from Pay Rates (day/night/weekend/holiday tiers), not a flat rate here. Alarm-response jobs aren't paid separately.
           </div>
           <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Pay rate ($/hour) — job hours</div>
-              <input type="number" min={0} step={0.5} value={payRate} onChange={(e) => setPayRate(e.target.value)} placeholder="e.g. 35" style={{ ...selectStyle, fontSize: 12 }} />
-            </div>
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Bank name</div>
               <input value={bankName} onChange={(e) => setBankName(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
             </div>
-          </div>
-          <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>Account name</div>
               <input value={bankAccountName} onChange={(e) => setBankAccountName(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
             </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
             <div style={{ width: 110 }}>
               <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginBottom: 3 }}>BSB</div>
               <input value={bsb} onChange={(e) => setBsb(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
@@ -10925,10 +10919,7 @@ function AccountRow({ account, setAccounts, zones, isSelf, lastKnownPassword, on
           </div>
           <button
             onClick={() => {
-              update({
-                payRate: payRate === "" ? null : Number(payRate),
-                bankName: bankName.trim(), bankAccountName: bankAccountName.trim(), bsb: bsb.trim(), bankAccountNumber: bankAccountNumber.trim(),
-              });
+              update({ bankName: bankName.trim(), bankAccountName: bankAccountName.trim(), bsb: bsb.trim(), bankAccountNumber: bankAccountNumber.trim() });
               setEditingPay(false);
               showToast("Pay details saved.");
             }}
