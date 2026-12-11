@@ -78,8 +78,20 @@ function blankAttendanceRow(rosterEntryId) {
 function isClockable(entry) {
   return !!(entry.startTime && entry.endTime);
 }
+function addDaysToDateStr(dateStr, days) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+// An overnight shift (e.g. 17:30-06:00) ends the next calendar day —
+// comparing "HH:MM" strings works because they're always zero-padded.
+// Without this, an overnight shift's end lands *before* its start,
+// giving it a negative/zero duration and making it look already over
+// the moment it begins.
 function shiftStartEndIso(entry) {
-  return { start: `${entry.date}T${entry.startTime}:00`, end: `${entry.date}T${entry.endTime}:00` };
+  const start = `${entry.date}T${entry.startTime}:00`;
+  const endDate = entry.endTime <= entry.startTime ? addDaysToDateStr(entry.date, 1) : entry.date;
+  return { start, end: `${endDate}T${entry.endTime}:00` };
 }
 
 // The roster entry's `run` is its region/zone name — Control Room calls

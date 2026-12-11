@@ -6495,8 +6495,9 @@ function PatrolShiftCard({ shift, onChanged }) {
   const [showCorrection, setShowCorrection] = useState(false);
   const showToast = useToast();
 
-  const startMs = new Date(`${shift.date}T${shift.startTime}:00`).getTime();
-  const endMs = new Date(`${shift.date}T${shift.endTime}:00`).getTime();
+  const { start: rosteredStartIso, end: rosteredEndIso } = rosteredShiftStartEndIso(shift.date, shift.startTime, shift.endTime);
+  const startMs = new Date(rosteredStartIso).getTime();
+  const endMs = new Date(rosteredEndIso).getTime();
   const now = Date.now();
   const isPast = now > endMs;
   const clockableWindowOpen = now >= startMs - 15 * 60000;
@@ -8281,8 +8282,7 @@ function ShiftReviewRow({ shift, onChanged, account, payRateTemplates, payRateRu
   const showToast = useToast();
 
   const ts = shift.timesheet || {};
-  const rosteredStart = `${shift.date}T${shift.startTime}:00`;
-  const rosteredEnd = `${shift.date}T${shift.endTime}:00`;
+  const { start: rosteredStart, end: rosteredEnd } = rosteredShiftStartEndIso(shift.date, shift.startTime, shift.endTime);
   const statusMeta = TIMESHEET_STATUS_META[ts.status || "open"];
   const failedAttempts = (shift.clockAttempts || []).filter((a) => a.result !== "ok");
 
@@ -12601,6 +12601,23 @@ function parseShiftTimeRange(text) {
   if (!m) return null;
   const pad = (n) => String(n).padStart(2, "0");
   return { startTime: `${pad(m[1])}:${pad(m[2])}`, endTime: `${pad(m[3])}:${pad(m[4])}` };
+}
+
+// An overnight shift (e.g. 17:30-06:00) ends the next calendar day —
+// comparing "HH:MM" strings works because they're always zero-padded.
+// Without this, an overnight shift's computed end lands *before* its
+// start, giving it a negative/zero duration and making it look already
+// over the moment it begins — mirrors shiftStartEndIso in
+// api/patrol-shifts.js.
+function rosteredShiftStartEndIso(date, startTime, endTime) {
+  const start = `${date}T${startTime}:00`;
+  if (endTime <= startTime) {
+    const d = new Date(`${date}T00:00:00`);
+    d.setDate(d.getDate() + 1);
+    const endDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    return { start, end: `${endDate}T${endTime}:00` };
+  }
+  return { start, end: `${date}T${endTime}:00` };
 }
 
 function Time24Input({ value, onChange, style, ...rest }) {
