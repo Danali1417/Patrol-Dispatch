@@ -8077,19 +8077,23 @@ function makeBlankPayRateRule() {
 
 function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, persistPayRateRules }) {
   const [form, setForm] = useState(null);
+  const [editingId, setEditingId] = useState(null);
   const showToast = useToast();
   const showConfirm = useConfirm();
   const patrolmen = accounts.filter((a) => a.role === "patrolman" || a.role === "provider");
   const templateById = new Map(payRateTemplates.map((t) => [t.id, t]));
 
-  function startNew() { setForm(makeBlankPayRateRule()); }
-  function cancel() { setForm(null); }
+  function startNew() { setEditingId(null); setForm(makeBlankPayRateRule()); }
+  function startEdit(r) { setEditingId(r.id); setForm({ ...r, staffLoginName: r.staffLoginName || "", run: r.run || "" }); }
+  function cancel() { setEditingId(null); setForm(null); }
 
   async function save() {
     if (!form.templateId) { showToast("Choose a rate template.", "error"); return; }
     const record = { ...form, staffLoginName: form.staffLoginName || null, run: form.run || null };
-    const ok = await persistPayRateRules("add", { record });
-    if (ok) { showToast("Rate rule added."); cancel(); }
+    const ok = editingId
+      ? await persistPayRateRules("update", { id: editingId, record })
+      : await persistPayRateRules("add", { record });
+    if (ok) { showToast(editingId ? "Rule saved." : "Rate rule added."); cancel(); }
     else showToast("Couldn't save — try again.", "error");
   }
 
@@ -8113,6 +8117,9 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
         <SectionTitle icon={DollarSign} title="Rate Rules" small />
         {!form && <button style={primaryBtn} onClick={startNew} disabled={payRateTemplates.length === 0}>+ New rule</button>}
       </div>
+      <div style={{ fontSize: 11.5, color: "var(--warn)", marginBottom: 10, maxWidth: 720 }}>
+        A rule only applies to shifts dated on or after its "Effective from" date — it never changes pay for shifts already worked before that date, even after you approve them.
+      </div>
       <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 16, maxWidth: 720 }}>
         Assign a rate template to everyone (company default), to everyone on one run, to one guard everywhere, or to one guard on one run. The most specific match wins: guard+run beats run, run beats guard, guard beats the company default.
       </div>
@@ -8120,6 +8127,7 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
 
       {form && (
         <div style={{ padding: 16, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)", marginBottom: 20, maxWidth: 620 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 10 }}>{editingId ? "Edit rule" : "New rule"}</div>
           <Field label="Rate template">
             <select value={form.templateId} onChange={(e) => setForm((f) => ({ ...f, templateId: e.target.value }))} style={selectStyle}>
               <option value="">Choose a template…</option>
@@ -8142,7 +8150,7 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
           </div>
           <Field label="Effective from"><input type="date" value={form.effectiveFrom} onChange={(e) => setForm((f) => ({ ...f, effectiveFrom: e.target.value }))} style={selectStyle} /></Field>
           <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-            <button style={primaryBtn} onClick={save}>Save rule</button>
+            <button style={primaryBtn} onClick={save}>{editingId ? "Save changes" : "Save rule"}</button>
             <button style={secondaryBtn} onClick={cancel}>Cancel</button>
           </div>
         </div>
@@ -8155,6 +8163,7 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
               <div style={{ fontSize: 13, fontWeight: 700 }}>{describeScope(r)}</div>
               <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{templateById.get(r.templateId)?.name || "(deleted template)"} · from {r.effectiveFrom}</div>
             </div>
+            <button onClick={() => startEdit(r)} style={iconBtn}><Pencil size={13} /></button>
             <button onClick={() => remove(r)} style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
           </div>
         ))}
@@ -8521,7 +8530,7 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
     const finalPay = payAmount != null ? Math.round((payAmount + netAdjustments) * 100) / 100 : null;
     const statusRow = payPeriodStatus.find((s) => s.patrolmanLoginName === p.loginName && s.periodStart === periodStart);
     const hasBankDetails = !!(p.bankName && p.bsb && p.bankAccountNumber);
-    return { account: p, hours, jobHours, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
+    return { account: p, hours, jobHours, jobPay, shiftHours, shiftPay, unratedShifts, shifts: patrolmanShifts, jobs: hoursData?.jobs || [], rate, payAmount, adjustments: adjustmentsForP, netAdjustments, finalPay, paid: !!statusRow?.paid, hasBankDetails };
   });
 
   async function togglePaid(row) {
@@ -8582,6 +8591,13 @@ function ControlRoomPaySheets({ accounts, payAdjustments, persistPayAdjustments,
                       {r.jobHours > 0 && r.rate == null && <span style={{ color: "var(--warn)" }}> · No pay rate set</span>}
                       {r.unratedShifts > 0 && <span style={{ color: "var(--warn)" }}> · {r.unratedShifts} shift{r.unratedShifts === 1 ? "" : "s"} with no Pay Rate resolved</span>}
                     </div>
+                    {(r.jobHours > 0 || r.shiftHours > 0) && (
+                      <div style={{ fontSize: 10.5, color: "var(--text-dim)", marginTop: 2 }}>
+                        {r.jobHours > 0 && <span>{r.jobHours.toFixed(2)}h job{r.rate != null ? ` @ $${r.rate.toFixed(2)}/hr = $${(r.jobPay ?? 0).toFixed(2)}` : " (no flat rate set)"}</span>}
+                        {r.jobHours > 0 && r.shiftHours > 0 && <span> + </span>}
+                        {r.shiftHours > 0 && <span>{r.shiftHours.toFixed(2)}h shift (Pay Rates) = ${r.shiftPay.toFixed(2)}</span>}
+                      </div>
+                    )}
                   </div>
                   <div style={{ fontSize: 12.5, width: 85, textAlign: "right" }}>{r.payAmount != null ? `$${r.payAmount.toFixed(2)}` : "—"}</div>
                   <div style={{ fontSize: 11.5, color: r.netAdjustments === 0 ? "var(--text-dim)" : (r.netAdjustments > 0 ? "var(--ok)" : "var(--breach)"), width: 75, textAlign: "right" }}>
