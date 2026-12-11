@@ -8027,8 +8027,8 @@ function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
             {form.lines.map((l, idx) => (
               <div key={l.id} style={{ padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
                 <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
-                    <input type="checkbox" checked={l.holiday} onChange={(e) => updateLine(idx, { holiday: e.target.checked })} /> Public holiday
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }} title="Leave this unchecked for a line that applies on normal working days — only check it for a special rate that applies on public holidays and nothing else.">
+                    <input type="checkbox" checked={l.holiday} onChange={(e) => updateLine(idx, { holiday: e.target.checked })} /> Only on public holidays
                   </label>
                   {!l.holiday && (
                     <div style={{ display: "flex", gap: 4 }}>
