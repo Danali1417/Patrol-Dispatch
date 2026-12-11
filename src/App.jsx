@@ -7955,6 +7955,18 @@ function makeBlankPayRateTemplate() {
   return { id: `rate_${Date.now()}`, name: "", lines: [makeBlankPayRateLine()] };
 }
 
+// A quick, at-a-glance summary of what a template actually pays — shown
+// next to its name wherever it's listed, since the name itself is just
+// a label (e.g. "$28.00" typed as a name pays nothing unless a line
+// underneath actually has that number in its $ field).
+function describeTemplateRate(template) {
+  const rates = (template?.lines || []).map((l) => Number(l.rate) || 0);
+  if (rates.length === 0 || rates.every((r) => r === 0)) return "No $ rate set";
+  const unique = Array.from(new Set(rates.filter((r) => r > 0)));
+  if (unique.length === 1) return `$${unique[0].toFixed(2)}/hr`;
+  return `$${Math.min(...unique).toFixed(2)}–$${Math.max(...unique).toFixed(2)}/hr (${rates.length} tiers)`;
+}
+
 function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState(null);
@@ -7968,6 +7980,10 @@ function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
   async function save() {
     if (!form.name.trim()) { showToast("Name is required.", "error"); return; }
     if (form.lines.length === 0) { showToast("Add at least one rate line.", "error"); return; }
+    if (form.lines.every((l) => !Number(l.rate))) {
+      showToast("Every line is $0/hour — set the $ amount on at least one line (the Template name is just a label, it doesn't set the rate).", "error");
+      return;
+    }
     const record = { ...form, name: form.name.trim(), lines: form.lines.map((l) => ({ ...l, rate: Number(l.rate) || 0 })) };
     const ok = editingId
       ? await persistPayRateTemplates("update", { id: editingId, record })
@@ -8004,7 +8020,9 @@ function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
 
       {form && (
         <div style={{ padding: 16, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)", marginBottom: 20, maxWidth: 760 }}>
-          <Field label="Template name"><input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Standard" style={selectStyle} /></Field>
+          <Field label="Template name (just a label — set the actual $ rate on each line below)">
+            <input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Standard, Weeknights, T77 Night Rate" style={selectStyle} />
+          </Field>
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
             {form.lines.map((l, idx) => (
               <div key={l.id} style={{ padding: 10, borderRadius: 7, border: "1px solid var(--border)", background: "var(--panel-alt)" }}>
@@ -8060,7 +8078,9 @@ function PayRateTemplatesEditor({ payRateTemplates, persistPayRateTemplates }) {
           <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 13, fontWeight: 700 }}>{t.name}</div>
-              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{t.lines.length} rate line{t.lines.length === 1 ? "" : "s"}</div>
+              <div style={{ fontSize: 11.5, color: describeTemplateRate(t) === "No $ rate set" ? "var(--warn)" : "var(--text-dim)" }}>
+                {t.lines.length} rate line{t.lines.length === 1 ? "" : "s"} · {describeTemplateRate(t)}
+              </div>
             </div>
             <button onClick={() => startEdit(t)} style={iconBtn}><Pencil size={13} /></button>
             <button onClick={() => remove(t)} style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
@@ -8162,7 +8182,11 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
           <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: 13, fontWeight: 700 }}>{describeScope(r)}</div>
-              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>{templateById.get(r.templateId)?.name || "(deleted template)"} · from {r.effectiveFrom}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
+                {templateById.get(r.templateId)?.name || "(deleted template)"}
+                {templateById.get(r.templateId) && <span style={{ color: describeTemplateRate(templateById.get(r.templateId)) === "No $ rate set" ? "var(--warn)" : "var(--text-dim)" }}> — {describeTemplateRate(templateById.get(r.templateId))}</span>}
+                {" "}· from {r.effectiveFrom}
+              </div>
             </div>
             <button onClick={() => startEdit(r)} style={iconBtn}><Pencil size={13} /></button>
             <button onClick={() => remove(r)} style={iconBtn}><Trash2 size={13} color="var(--breach)" /></button>
