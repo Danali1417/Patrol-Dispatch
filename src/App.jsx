@@ -9026,8 +9026,13 @@ function CreateRosterShift({ initial, editing = null, weekDates, zones, patrolme
   const [loginName, setLoginName] = useState(editing ? knownLogin || "__custom__" : "");
   const [customName, setCustomName] = useState(editing && !knownLogin ? editing.patrolmanName || "" : "");
   const [shift, setShift] = useState(editing?.shift || "");
-  const [startTime, setStartTime] = useState(editing?.startTime || "");
-  const [endTime, setEndTime] = useState(editing?.endTime || "");
+  // Entries made before Clock-in start/end existed (or imported from
+  // Excel) only ever got the free-text Shift label — backfill the real
+  // time fields from it here so opening one to fix it doesn't also
+  // require retyping the Shift text just to trigger the auto-parse.
+  const editingBackfill = editing && !editing.startTime && !editing.endTime ? parseShiftTimeRange(editing.shift) : null;
+  const [startTime, setStartTime] = useState(editing?.startTime || editingBackfill?.startTime || "");
+  const [endTime, setEndTime] = useState(editing?.endTime || editingBackfill?.endTime || "");
   const [alsoDays, setAlsoDays] = useState([]);
   const [error, setError] = useState("");
   const account = patrolmen.find((p) => p.loginName === loginName);
@@ -13279,8 +13284,32 @@ function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, pe
   }
 
   function startAdd() { setEditingId(null); setForm({ ...blank, date: selectedDate }); setError(""); }
-  function startEdit(entry) { setEditingId(entry.id); setForm({ ...entry }); setError(""); }
+  function startEdit(entry) {
+    setEditingId(entry.id);
+    // Entries made before Clock-in start/end existed (or imported from
+    // Excel) only ever got the free-text Shift label — backfill the real
+    // time fields from it here so opening one to fix it doesn't also
+    // require retyping the Shift text just to trigger the auto-parse.
+    const backfill = !entry.startTime && !entry.endTime ? parseShiftTimeRange(entry.shift) : null;
+    setForm({ ...entry, ...(backfill || {}) });
+    setError("");
+  }
   function cancelEdit() { setEditingId(null); setForm({ ...blank, date: selectedDate }); setError(""); }
+
+  const [backfillBusy, setBackfillBusy] = useState(false);
+  async function backfillAllClockTimes() {
+    const candidates = roster.filter((r) => !r.startTime && !r.endTime && parseShiftTimeRange(r.shift));
+    if (!candidates.length) { showToast("Nothing to fix — every entry with a parseable Shift already has clock-in times, or has none to parse."); return; }
+    setBackfillBusy(true);
+    let fixed = 0;
+    for (const entry of candidates) {
+      const parsed = parseShiftTimeRange(entry.shift);
+      const r = await persistRoster("update", { id: entry.id, entry: { ...entry, ...parsed } });
+      if (r?.ok) fixed++;
+    }
+    setBackfillBusy(false);
+    showToast(`Backfilled clock-in times on ${fixed} of ${candidates.length} roster entr${candidates.length === 1 ? "y" : "ies"} from their Shift text.`);
+  }
 
   function save() {
     setError("");
@@ -13320,11 +13349,17 @@ function RosterView({ zones, accounts, roster, persistRoster, publicHolidays, pe
     <div>
       <SectionTitle icon={CalendarDays} title="Roster" />
 
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18, flexWrap: "wrap" }}>
         <Field label="Date" style={{ marginBottom: 0 }}>
           <input type="date" value={selectedDate} onChange={(e) => { setSelectedDate(e.target.value); if (!editingId) setForm((f) => ({ ...f, date: e.target.value })); }} style={{ ...selectStyle, width: 180 }} />
         </Field>
         <button onClick={() => setSelectedDate(todayISO())} style={{ ...secondaryBtn, marginTop: 19 }}>Today</button>
+        <button
+          onClick={backfillAllClockTimes} disabled={backfillBusy} style={{ ...secondaryBtn, marginTop: 19 }}
+          title={'For every roster entry across every date with no Clock-in start/end set, tries to parse them from its Shift text (e.g. "1800-0600") so it shows up in Timesheets.'}
+        >
+          {backfillBusy ? "Fixing…" : "Fix missing clock-in times"}
+        </button>
       </div>
 
       <SectionTitle icon={UserPlus} title={editingId ? "Edit roster entry" : "Add roster entry"} small />
