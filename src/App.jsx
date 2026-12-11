@@ -8176,8 +8176,11 @@ function PayRateRulesEditor({ accounts, zones, payRateTemplates, payRateRules, p
 function ControlRoomTimesheets({ accounts, zones, payRateTemplates, payRateRules, publicHolidays }) {
   const [shifts, setShifts] = useState(null);
   const [error, setError] = useState("");
-  const todayIso = isoDateOnly(new Date().toISOString());
-  const [filterFrom, setFilterFrom] = useState(todayIso);
+  // Defaults to a wide-enough window that a shift from a few days ago —
+  // still sitting unapproved because nobody got to it yet — doesn't
+  // silently fall outside what's shown the next time someone opens this
+  // tab; "today only forward" previously hid exactly that.
+  const [filterFrom, setFilterFrom] = useState(isoDateOnly(new Date(Date.now() - 14 * 86400000).toISOString()));
   const [filterTo, setFilterTo] = useState(isoDateOnly(new Date(Date.now() + 7 * 86400000).toISOString()));
   const [filterRun, setFilterRun] = useState("");
 
