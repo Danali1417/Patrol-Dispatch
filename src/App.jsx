@@ -557,7 +557,10 @@ function keyJobRemaining(job, now) {
 }
 
 function patrolProgress(job) {
-  return { completed: job.patrolLogs?.length || 0, required: job.patrolsRequired || 0 };
+  // Only a patrol pass that has its own offsite time counts as completed —
+  // an entry still missing one is the patrolman's currently-in-progress
+  // pass (onsite, outcome not yet submitted), not a finished patrol.
+  return { completed: (job.patrolLogs || []).filter((p) => p.offsiteTime).length, required: job.patrolsRequired || 0 };
 }
 
 function minutesSince(iso, now) {
@@ -1771,7 +1774,7 @@ export default function SentrylinePrototype() {
           ) : session.role === "provider" ? (
             <ProviderView session={session} jobs={jobs} persist={persistJobs} now={now} />
           ) : (
-            <PatrolmanView session={session} roster={roster} jobs={jobs} persist={persistJobs} outcomePhrases={outcomePhrases} now={now} />
+            <PatrolmanView session={session} roster={roster} jobs={jobs} persist={persistJobs} outcomePhrases={outcomePhrases} now={now} companyName={companyName} logoUrl={logoUrl} />
           )}
           <ToastOverlay toast={toast} />
           <ConfirmDialog confirmState={confirmState} onClose={() => setConfirmState(null)} />
@@ -2325,6 +2328,78 @@ function PatrolProgressChip({ job }) {
     <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontFamily: "var(--mono)", fontSize: 11, fontWeight: 700, color, border: `1px solid ${color}66`, padding: "3px 8px", borderRadius: 20 }}>
       <RotateCcw size={11} /> {completed}/{required} patrols
     </span>
+  );
+}
+
+// Control Room's view of every patrol pass logged against a Random Patrol
+// job — each one now holds its own onsite/offsite time, outcome, docket
+// and photos (see JobDetailPatrolman's submit()), so this replaces what
+// used to be a single shared onsite/offsite/outcome/photos block that
+// only ever actually reflected the very last pass. Photos are fetched on
+// demand per pass (not all N eagerly) since most of the time nobody opens
+// more than one or two to check.
+function RandomPatrolHistory({ job }) {
+  const [openIndex, setOpenIndex] = useState(null);
+  const [photosByIndex, setPhotosByIndex] = useState({});
+  const patrols = job.patrolLogs || [];
+
+  async function toggle(p) {
+    if (openIndex === p.index) { setOpenIndex(null); return; }
+    setOpenIndex(p.index);
+    if (p.photoCount > 0 && !photosByIndex[p.index]) {
+      const photos = await fetchJobPhotos(`${job.id}:p${p.index}`);
+      setPhotosByIndex((prev) => ({ ...prev, [p.index]: photos }));
+    }
+  }
+
+  if (patrols.length === 0) return <div style={{ fontSize: 12, color: "var(--text-dim)" }}>No patrols logged yet.</div>;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {[...patrols].reverse().map((p) => {
+        const done = !!p.offsiteTime;
+        const open = openIndex === p.index;
+        return (
+          <div key={p.index} style={{ borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+            <button
+              onClick={() => toggle(p)}
+              style={{ width: "100%", textAlign: "left", padding: "10px 12px", background: "none", border: "none", cursor: "pointer", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}
+            >
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700 }}>Patrol {p.index} of {job.patrolsRequired || 0}</div>
+                <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
+                  Onsite {fmtDateTime(p.onsiteTime)}{done ? ` — Offsite ${fmtDateTime(p.offsiteTime)}` : " — in progress"}
+                </div>
+              </div>
+              <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: done ? "var(--ok)" : "var(--warn)" }}>{done ? "Submitted" : "Onsite"}</span>
+            </button>
+            {open && (
+              <div style={{ padding: "0 12px 12px" }}>
+                {p.docketNo && <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 4 }}>Docket: {p.docketNo}</div>}
+                {p.outcomeNotes && <div style={{ fontSize: 12.5, whiteSpace: "pre-wrap", marginBottom: 8 }}>{p.outcomeNotes}</div>}
+                {!done && <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Not yet submitted by the patrolman.</div>}
+                {p.photoCount > 0 && (
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {!photosByIndex[p.index] ? (
+                      <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Loading photos…</div>
+                    ) : (
+                      photosByIndex[p.index].map((ph, i) => (
+                        <img
+                          key={i} src={ph.dataUrl} alt="patrol evidence"
+                          onClick={() => openDataUrlImage(ph.dataUrl)}
+                          title="Click to open full size in a new tab"
+                          style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)", cursor: "pointer" }}
+                        />
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -4443,49 +4518,58 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
               )}
             </div>
           )}
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 6 }}>
-            {isArchived ? (
-              <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
-                Onsite {fmtDateTime(job.onsiteTime)} · Offsite {fmtDateTime(job.offsiteTime)}
+          {job.jobType === "randomPatrol" ? (
+            <>
+              <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
+                {patrolProgress(job).completed} of {job.patrolsRequired || 0} patrols completed — each pass below has its own onsite/offsite time, outcome, docket and photos, and already emailed its own backup the moment it was submitted.
               </div>
-            ) : (
-              <>
-                <div>
-                  <div style={{ fontSize: 10.5, color: "var(--text-dim)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 3 }}>Onsite</div>
-                  <input type="datetime-local" value={onsiteEdit} onChange={(e) => setOnsiteEdit(e.target.value)} style={{ ...selectStyle, width: "auto", padding: "5px 8px", fontSize: 12 }} />
-                </div>
-                <div>
-                  <div style={{ fontSize: 10.5, color: "var(--text-dim)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 3 }}>Offsite</div>
-                  <input type="datetime-local" value={offsiteEdit} onChange={(e) => setOffsiteEdit(e.target.value)} style={{ ...selectStyle, width: "auto", padding: "5px 8px", fontSize: 12 }} />
-                </div>
-                {(onsiteChanged || offsiteChanged) && (
-                  <button onClick={saveTimes} style={{ ...primaryBtn, padding: "6px 12px", fontSize: 12 }}><CheckCircle2 size={13} /> Save times</button>
+              <RandomPatrolHistory job={job} />
+            </>
+          ) : (
+            <>
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 6 }}>
+                {isArchived ? (
+                  <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                    Onsite {fmtDateTime(job.onsiteTime)} · Offsite {fmtDateTime(job.offsiteTime)}
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <div style={{ fontSize: 10.5, color: "var(--text-dim)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 3 }}>Onsite</div>
+                      <input type="datetime-local" value={onsiteEdit} onChange={(e) => setOnsiteEdit(e.target.value)} style={{ ...selectStyle, width: "auto", padding: "5px 8px", fontSize: 12 }} />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10.5, color: "var(--text-dim)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 3 }}>Offsite</div>
+                      <input type="datetime-local" value={offsiteEdit} onChange={(e) => setOffsiteEdit(e.target.value)} style={{ ...selectStyle, width: "auto", padding: "5px 8px", fontSize: 12 }} />
+                    </div>
+                    {(onsiteChanged || offsiteChanged) && (
+                      <button onClick={saveTimes} style={{ ...primaryBtn, padding: "6px 12px", fontSize: 12 }}><CheckCircle2 size={13} /> Save times</button>
+                    )}
+                  </>
                 )}
-              </>
-            )}
-            <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
-              {isResponseJob(job)
-                ? `response time ${jobTiming(job, now).elapsed}m (SLA ${jobTiming(job, now).slaMin}m)`
-                : job.jobType === "randomPatrol"
-                ? `${patrolProgress(job).completed}/${job.patrolsRequired || 0} patrols completed`
-                : job.dueBy ? `due by ${fmtDateTime(job.dueBy)}` : null}
-            </div>
-          </div>
-          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
-            Docket No: <b style={{ color: "var(--text)" }}>{job.docketNo || "—"}</b>
-          </div>
+                <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                  {isResponseJob(job)
+                    ? `response time ${jobTiming(job, now).elapsed}m (SLA ${jobTiming(job, now).slaMin}m)`
+                    : job.dueBy ? `due by ${fmtDateTime(job.dueBy)}` : null}
+                </div>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
+                Docket No: <b style={{ color: "var(--text)" }}>{job.docketNo || "—"}</b>
+              </div>
+            </>
+          )}
           {isArchived ? (
             <div style={{ ...selectStyle, minHeight: 84, whiteSpace: "pre-wrap", color: "var(--text)" }}>{notes || "—"}</div>
           ) : (
-            <UpperTextarea rows={4} value={notes} onChange={setNotes} style={{ ...selectStyle, resize: "vertical" }} />
+            <UpperTextarea rows={4} value={notes} onChange={setNotes} placeholder={job.jobType === "randomPatrol" ? "Optional overall summary for the client — each patrol's own findings are listed above." : undefined} style={{ ...selectStyle, resize: "vertical" }} />
           )}
-          {isArchived && photosLoaded && photos.length === 0 && job.photoCount > 0 && (
+          {job.jobType !== "randomPatrol" && isArchived && photosLoaded && photos.length === 0 && job.photoCount > 0 && (
             <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginTop: 8 }}>
               <Camera size={12} style={{ verticalAlign: -1, marginRight: 4 }} />
               {job.photoCount} attendance photo{job.photoCount !== 1 ? "s" : ""} — emailed as a backup and removed once this job was archived.
             </div>
           )}
-          {photos.length > 0 && (
+          {job.jobType !== "randomPatrol" && photos.length > 0 && (
             <div style={{ display: "flex", gap: 10, marginTop: 10, flexWrap: "wrap" }}>
               {photos.map((p, i) => (
                 <div key={i} style={{ width: 100 }}>
@@ -4520,7 +4604,7 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
               ))}
             </div>
           )}
-          {!isArchived && photos.length < MAX_ATTENDANCE_PHOTOS && (
+          {job.jobType !== "randomPatrol" && !isArchived && photos.length < MAX_ATTENDANCE_PHOTOS && (
             <div style={{ marginTop: 10 }}>
               <button
                 onClick={() => operatorPhotoFileRef.current?.click()}
@@ -4537,7 +4621,7 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
               <button onClick={() => logAction("Results updated", notes.trim(), { reviewNotes: notes })} style={primaryBtn}><CheckCircle2 size={14} /> Save changes</button>
             )}
             {!isArchived && job.status === "submitted" && <button onClick={() => logAction("Marked reviewed", "", { status: "reviewed", reviewNotes: notes })} style={secondaryBtn}><CheckCircle2 size={14} /> Mark reviewed</button>}
-            {!isArchived && job.status === "submitted" && !showActionRequestForm && (
+            {!isArchived && job.status === "submitted" && job.jobType !== "randomPatrol" && !showActionRequestForm && (
               <button onClick={() => setShowActionRequestForm(true)} style={{ ...secondaryBtn, color: "var(--breach)", borderColor: "var(--breach)" }}><AlertTriangle size={14} /> Need further action</button>
             )}
             {!isArchived && (job.status === "reviewed" || job.status === "submitted") && <button onClick={() => { logAction("Prepared client email", "", { reviewNotes: notes }); setShowEmail(true); }} style={primaryBtn}><Mail size={14} /> Prepare client email</button>}
@@ -5078,6 +5162,82 @@ async function sendPhotoBackupEmail(job, companyName, now, logoUrl, roster, patr
     `Outcome: ${job.reviewNotes || job.cancelReason || "—"}`,
     ``,
     `${attachments.length} attendance photo${attachments.length !== 1 ? "s" : ""} attached${pdfAttachment ? ", plus the attendance report PDF." : "."}`,
+  ].filter((l) => l !== null).join("\n");
+  try {
+    const res = await fetch("/api/send-client-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-App-Secret": import.meta.env.VITE_APP_MAIL_SECRET || "" },
+      body: JSON.stringify({ internalBackup: true, subject, text, attachments: [...(pdfAttachment ? [pdfAttachment] : []), ...attachments] }),
+    });
+    return { sent: res.ok };
+  } catch (e) {
+    return { sent: false };
+  }
+}
+
+function patrolPhotoAttachments(job, patrolIndex, photos) {
+  return photos
+    .map((p, i) => {
+      const match = /^data:([^;]+);base64,(.*)$/.exec(p.dataUrl || "");
+      if (!match) return null;
+      const [, contentType, content] = match;
+      const ext = contentType.split("/")[1] || "jpg";
+      return { filename: `${job.jobNumber}-patrol${patrolIndex}-photo-${i + 1}.${ext}`, content, contentType };
+    })
+    .filter(Boolean);
+}
+
+// Fired the instant a single random-patrol pass is submitted (see
+// submit() in JobDetailPatrolman) — unlike a normal job, where the backup
+// email only goes out later when Control Room reviews/emails/cancels, a
+// Random Patrol job can span many hours and many separate site visits, so
+// each pass gets its own backup email right away: distinguishable by
+// patrol number in the subject, so "which visit was this" is never a
+// mystery the way a single end-of-job email made it (see this job type's
+// own history for why that mattered). Best-effort — a failed send here
+// never blocks the patrolman's submission; the per-patrol photos stay on
+// file (ops:jobphotos:<jobId>:p<n>) for the daily archive sweep's own
+// orphan-backfill to pick up and retry later (see jobArchive.js).
+async function sendPatrolBackupEmail(job, patrolEntry, photos, companyName, now, logoUrl, roster, patrolmen) {
+  const required = job.patrolsRequired || 0;
+  const attachments = patrolPhotoAttachments(job, patrolEntry.index, photos);
+  const subject = `Random patrol ${patrolEntry.index} of ${required} — Job #${job.jobNumber}${job.siteName ? ` — ${job.siteName}` : ""}`;
+  let pdfAttachment = null;
+  try {
+    // A synthetic job-shaped object scoped to just this one pass — reuses
+    // the normal attendance PDF builder (which expects one onsite/offsite/
+    // outcome/photos set) without it needing to know Random Patrol jobs
+    // now hold many of those.
+    const patrolPdfJob = {
+      ...job,
+      onsiteTime: patrolEntry.onsiteTime,
+      offsiteTime: patrolEntry.offsiteTime,
+      onsiteLocation: patrolEntry.onsiteLocation,
+      onsiteLocationName: patrolEntry.onsiteLocationName,
+      offsiteLocation: patrolEntry.offsiteLocation,
+      offsiteLocationName: patrolEntry.offsiteLocationName,
+      outcomeNotes: patrolEntry.outcomeNotes,
+      docketNo: patrolEntry.docketNo,
+      photos,
+    };
+    const pdfBase64 = await buildJobAttendancePdfBase64(patrolPdfJob, companyName, now, logoUrl, roster, patrolmen);
+    pdfAttachment = { filename: `${job.jobNumber}-patrol${patrolEntry.index}-attendance.pdf`, content: pdfBase64, contentType: "application/pdf" };
+  } catch (e) {
+    // Best-effort — a failed PDF build shouldn't block the photo backup itself.
+  }
+  const text = [
+    `Job ${job.jobNumber} — ${job.siteName || "—"}`,
+    `Random patrol ${patrolEntry.index} of ${required}`,
+    `Address: ${job.address || "—"}`,
+    `Patrolman: ${job.assigneeName || "—"}`,
+    `Onsite: ${fmtDateTime(patrolEntry.onsiteTime)}`,
+    `Offsite: ${fmtDateTime(patrolEntry.offsiteTime)}`,
+    `Outcome: ${patrolEntry.outcomeNotes || "—"}`,
+    patrolEntry.docketNo ? `Docket No: ${patrolEntry.docketNo}` : null,
+    ``,
+    attachments.length > 0
+      ? `${attachments.length} attendance photo${attachments.length !== 1 ? "s" : ""} attached${pdfAttachment ? ", plus the attendance report PDF." : "."}`
+      : (pdfAttachment ? "Attendance report PDF attached." : "No photos were attached to this patrol."),
   ].filter((l) => l !== null).join("\n");
   try {
     const res = await fetch("/api/send-client-email", {
@@ -6208,7 +6368,7 @@ function StandDownNotices({ jobs, session, persist }) {
   );
 }
 
-function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) {
+function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now, companyName, logoUrl }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
   const [subTab, setSubTab] = useState("jobs");
@@ -6226,7 +6386,7 @@ function PatrolmanView({ session, roster, jobs, persist, outcomePhrases, now }) 
   const isRosteredToday = roster?.some((r) => r.date === rosterDateISO() && r.patrolmanLoginName === session.loginName);
 
   if (selected) {
-    return <div style={{ padding: 20, maxWidth: 520 }}><JobDetailPatrolman job={selected} jobs={jobs} session={session} persist={persist} outcomePhrases={outcomePhrases} now={now} onBack={() => setSelectedId(null)} /></div>;
+    return <div style={{ padding: 20, maxWidth: 520 }}><JobDetailPatrolman job={selected} jobs={jobs} session={session} persist={persist} outcomePhrases={outcomePhrases} now={now} roster={roster} companyName={companyName} logoUrl={logoUrl} onBack={() => setSelectedId(null)} /></div>;
   }
 
   return (
@@ -6950,7 +7110,7 @@ function EtaModal({ onConfirm, onClose }) {
   );
 }
 
-function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, onBack }) {
+function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, onBack, roster, companyName, logoUrl }) {
   const isCancelled = job.status === "cancelled";
   // Control room sent this back for a correction/addition — treated like
   // a not-yet-submitted job below so the outcome form reopens (pre-filled
@@ -6959,13 +7119,34 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
   // completed submission.
   const needsAction = job.status === "needsAction";
   const submitted = job.status !== "dispatched" && !needsAction && !isCancelled;
+  const isOnsite = !!job.onsiteTime;
+  const isRandomPatrol = job.jobType === "randomPatrol";
+  const patrolLogsArr = job.patrolLogs || [];
+  // The one pass that's been marked onsite but not yet submitted (at most
+  // one at a time) — null means there's no pass currently in progress,
+  // either because the patrolman hasn't started the next one yet, or
+  // (once patrolsDone) because every required pass is already finished.
+  const currentPatrol = isRandomPatrol ? patrolLogsArr.find((p) => !p.offsiteTime) || null : null;
+  const { completed: patrolsCompleted, required: patrolsRequired } = patrolProgress(job);
+  const patrolsDone = isRandomPatrol && patrolsRequired > 0 && patrolsCompleted >= patrolsRequired;
+  // A Random Patrol job has no single arrival/departure — the outcome form
+  // unlocks per pass, the moment that specific pass is marked onsite, not
+  // once every pass is done (that used to gate the *whole job's* outcome
+  // form behind the very last patrol, leaving no way to close out pass 1
+  // on its own).
+  const readyForOutcome = isRandomPatrol ? !!currentPatrol : isOnsite;
+  // Each random-patrol pass gets its own draft/photo key (job.id doesn't
+  // change between passes, so without this, pass 2's form would start out
+  // holding pass 1's already-submitted text) — see submit()'s matching
+  // per-pass photo key.
+  const draftKey = isRandomPatrol ? (currentPatrol ? `${job.id}:p${currentPatrol.index}` : null) : job.id;
   // A still-in-progress job restores whatever outcome text, docket number,
   // and photos were last saved before the tab closed, crashed, or lost
   // signal — see jobDraft.js. A job the server already shows as
   // submitted/cancelled never needs one, so none is loaded for it.
-  const initialDraft = !submitted && !isCancelled ? loadJobDraft(job.id) : null;
-  const [outcome, setOutcome] = useState(initialDraft?.outcome ?? job.outcomeNotes ?? "");
-  const [docketNo, setDocketNo] = useState(initialDraft?.docketNo ?? job.docketNo ?? "");
+  const initialDraft = !submitted && !isCancelled && draftKey ? loadJobDraft(draftKey) : null;
+  const [outcome, setOutcome] = useState(initialDraft?.outcome ?? (isRandomPatrol ? "" : job.outcomeNotes ?? ""));
+  const [docketNo, setDocketNo] = useState(initialDraft?.docketNo ?? (isRandomPatrol ? "" : job.docketNo ?? ""));
   const [photos, setPhotos] = useState(initialDraft?.photos ?? []);
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -6986,22 +7167,29 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
   // it's already been saved to the server).
   const pendingUploadsRef = useRef(new Map());
   const showToast = useToast();
-  const isOnsite = !!job.onsiteTime;
-  const isRandomPatrol = job.jobType === "randomPatrol";
-  const { completed: patrolsCompleted, required: patrolsRequired } = patrolProgress(job);
-  // A Random Patrol job has no single arrival/departure — it's "ready to
-  // submit" once every required patrol pass has been logged, not once the
-  // patrolman is merely onsite (the first patrol log sets onsiteTime, but
-  // that's only patrol 1 of N).
-  const patrolsDone = isRandomPatrol && patrolsRequired > 0 && patrolsCompleted >= patrolsRequired;
-  const readyForOutcome = isRandomPatrol ? patrolsDone : isOnsite;
 
   // Already-submitted jobs have their photos in their own key, not on
   // `job` — see jobPhotos.js. A job still being worked has none to fetch yet
-  // (unless a draft above already restored some).
+  // (unless a draft above already restored some). Not relevant to Random
+  // Patrol (each pass has its own photos, fetched by RandomPatrolHistory
+  // instead), where job.photoCount stays 0 throughout.
   useEffect(() => {
-    if (job.photoCount > 0) fetchJobPhotos(job.id).then(setPhotos);
-  }, [job.id, job.photoCount]);
+    if (!isRandomPatrol && job.photoCount > 0) fetchJobPhotos(job.id).then(setPhotos);
+  }, [job.id, job.photoCount, isRandomPatrol]);
+
+  // Resets the outcome form between random-patrol passes — job.id doesn't
+  // change between passes (same job, over its whole N-patrol window), so
+  // without this, the fields above would only ever be initialized once,
+  // on the very first pass, and keep showing it forever after.
+  useEffect(() => {
+    if (!isRandomPatrol) return;
+    const draft = draftKey ? loadJobDraft(draftKey) : null;
+    setOutcome(draft?.outcome ?? "");
+    setDocketNo(draft?.docketNo ?? "");
+    setPhotos(draft?.photos ?? []);
+    setSubmitError(null);
+    // eslint-disable-next-line
+  }, [draftKey, isRandomPatrol]);
 
   // Mirrors outcome/docketNo/photos into localStorage as they change, so a
   // dropped connection or a killed tab never costs the patrolman the work —
@@ -7009,15 +7197,23 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
   // failure. Debounced so typing doesn't re-serialize the whole draft
   // (photos included) on every keystroke. Once the server shows this job as
   // already submitted/cancelled — including right after this component's
-  // own successful submit() — any draft is stale and removed.
+  // own successful submit() — any draft is stale and removed. Random
+  // Patrol clears its own per-pass draft explicitly inside submit() instead
+  // (by the time this effect would next run, draftKey has already moved on
+  // to the next pass or gone null, too late to clear the right key).
   useEffect(() => {
+    if (isRandomPatrol) {
+      if (!draftKey) return;
+      const t = setTimeout(() => saveJobDraft(draftKey, { outcome, docketNo, photos }), 400);
+      return () => clearTimeout(t);
+    }
     if (submitted || isCancelled) {
       clearJobDraft(job.id);
       return;
     }
     const t = setTimeout(() => saveJobDraft(job.id, { outcome, docketNo, photos }), 400);
     return () => clearTimeout(t);
-  }, [job.id, submitted, isCancelled, outcome, docketNo, photos]);
+  }, [job.id, draftKey, isRandomPatrol, submitted, isCancelled, outcome, docketNo, photos]);
 
   // Quick-phrases just fill in a starting point — appended (not replacing
   // anything already typed) so the field stays fully editable. Skipped if
@@ -7123,25 +7319,33 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
     setActionBusy(false);
   }
 
-  // Each press logs one completed patrol pass — the first also marks the
-  // job onsite (so JobProgressBar's "Onsite" milestone reflects the first
-  // arrival), but unlike markOnsite this can be pressed repeatedly, once
-  // per pass, until patrolsRequired is reached and the outcome form below
-  // unlocks.
+  // Starts the next patrol pass — persists an onsite-only stub (no
+  // offsite/outcome yet) right away, so a crash or lost signal right after
+  // arriving still remembers this pass started. The outcome form below
+  // then picks it up as currentPatrol and unlocks for this specific pass
+  // (not the whole job — see readyForOutcome above).
   async function logPatrol() {
+    if (currentPatrol) return; // a pass is already in progress — nothing new to start
     setActionBusy(true);
     const location = await getCurrentLocation();
     const locationName = location ? await reverseGeocode(location.lat, location.lon) : null;
-    const entry = { time: new Date().toISOString(), location: location ? { lat: location.lat, lon: location.lon } : null, locationName };
+    const nowIso = new Date().toISOString();
+    const entry = {
+      index: patrolsCompleted + 1,
+      time: nowIso, // latestTouch (api/kv.js) uses this for its conflict-merge recency check
+      onsiteTime: nowIso,
+      onsiteLocation: location ? { lat: location.lat, lon: location.lon } : null,
+      onsiteLocationName: locationName,
+      offsiteTime: null,
+    };
     const updated = jobs.map((j) => (j.id === job.id ? {
       ...j,
-      acknowledgedAt: j.acknowledgedAt || entry.time,
-      onsiteTime: j.onsiteTime || entry.time,
+      acknowledgedAt: j.acknowledgedAt || nowIso,
+      onsiteTime: j.onsiteTime || nowIso,
       patrolLogs: [...(j.patrolLogs || []), entry],
     } : j));
     await persist(updated);
     setActionBusy(false);
-    showToast(`Patrol ${patrolsCompleted + 1} of ${patrolsRequired} logged.`);
   }
 
   async function submit() {
@@ -7169,6 +7373,46 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
         const resolved = resolvedById.has(localId) ? resolvedById.get(localId) : originalPath;
         return resolved ? { ...p, originalPath: resolved } : p;
       });
+
+      if (isRandomPatrol) {
+        if (!currentPatrol) throw new Error("No patrol in progress to submit.");
+        const offsiteTime = new Date().toISOString();
+        const photoKey = `${job.id}:p${currentPatrol.index}`;
+        // Saved under this pass's own key (see jobPhotos.js) before the job
+        // record itself is touched — same ordering guarantee as a normal
+        // job's submit() below: a patrol is never marked submitted pointing
+        // at photos that failed to save.
+        if (photosToSave.length > 0) await persistJobPhotos(photoKey, photosToSave);
+        const finishedEntry = {
+          ...currentPatrol,
+          offsiteTime,
+          offsiteLocation: location ? { lat: location.lat, lon: location.lon } : null,
+          offsiteLocationName: locationName,
+          outcomeNotes: outcome.trim(),
+          docketNo: docketNo.trim(),
+          photoCount: photosToSave.length,
+        };
+        const newPatrolLogs = patrolLogsArr.map((p) => (p.index === currentPatrol.index ? finishedEntry : p));
+        const willCloseJob = newPatrolLogs.filter((p) => p.offsiteTime).length >= patrolsRequired;
+        const updated = jobs.map((j) => (j.id === job.id ? {
+          ...j,
+          patrolLogs: newPatrolLogs,
+          // Only the very last pass closes the whole job — every earlier
+          // one leaves status "dispatched" so it stays on the board,
+          // ready for the next pass whenever the patrolman comes back.
+          ...(willCloseJob ? { status: "submitted", offsiteTime, offsiteLocation: finishedEntry.offsiteLocation, offsiteLocationName: locationName } : {}),
+        } : j));
+        await persist(updated, { throwOnError: true });
+        clearJobDraft(photoKey);
+        // Best-effort — this patrol's own backup email, distinguishable by
+        // patrol number in the subject, fires right away rather than
+        // waiting for every other pass to finish too.
+        sendPatrolBackupEmail(job, finishedEntry, photosToSave, companyName, now, logoUrl, roster, []).catch(() => {});
+        showToast(willCloseJob ? `Patrol ${finishedEntry.index} of ${patrolsRequired} submitted — job complete.` : `Patrol ${finishedEntry.index} of ${patrolsRequired} submitted.`);
+        if (willCloseJob) onBack();
+        return;
+      }
+
       // Photos are saved to their own key first (see jobPhotos.js) — the job
       // record itself only carries the count, so the board's poll never has
       // to move photo bytes. Sequenced so a job is never marked submitted
@@ -7261,11 +7505,11 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
         </div>
       )}
 
-      {!submitted && !isCancelled && isRandomPatrol && !patrolsDone && (
+      {!submitted && !isCancelled && isRandomPatrol && !patrolsDone && !currentPatrol && (
         <div style={{ marginTop: 20 }}>
           <SectionTitle icon={RotateCcw} title="Random patrols" small />
           <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginBottom: 12 }}>
-            {patrolsCompleted} of {patrolsRequired} patrols completed{job.patrolWindowEnd ? ` — complete by ${fmtDateTime(job.patrolWindowEnd)}` : ""}. Log each patrol as soon as you finish it — control room sees your progress update immediately.
+            {patrolsCompleted} of {patrolsRequired} patrols completed{job.patrolWindowEnd ? ` — complete by ${fmtDateTime(job.patrolWindowEnd)}` : ""}. Log each patrol as soon as you arrive, then submit its outcome before you leave — control room sees your progress update immediately.
           </div>
           <button onClick={logPatrol} disabled={actionBusy} style={{ ...primaryBtn, width: "100%", justifyContent: "center", opacity: actionBusy ? 0.6 : 1 }}>
             <RotateCcw size={14} /> {actionBusy ? "Getting your location…" : `Log patrol ${patrolsCompleted + 1} of ${patrolsRequired}`}
@@ -7289,10 +7533,10 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
             </div>
           ) : (
             <div style={{ fontSize: 11.5, color: "var(--ok)", marginBottom: 10 }}>
-              {isRandomPatrol ? `${patrolsCompleted} of ${patrolsRequired} patrols completed` : `Onsite at ${fmtTime(job.onsiteTime)}`}
+              {isRandomPatrol ? `Patrol ${currentPatrol?.index} of ${patrolsRequired} — onsite at ${fmtTime(currentPatrol?.onsiteTime)}` : `Onsite at ${fmtTime(job.onsiteTime)}`}
             </div>
           )}
-          <SectionTitle icon={CheckCircle2} title={needsAction ? "Update outcome" : "Submit outcome"} small />
+          <SectionTitle icon={CheckCircle2} title={needsAction ? "Update outcome" : isRandomPatrol ? `Submit patrol ${currentPatrol?.index} of ${patrolsRequired}` : "Submit outcome"} small />
           {outcomePhrases?.length > 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
               {outcomePhrases.map((p) => (
@@ -7333,12 +7577,29 @@ function JobDetailPatrolman({ job, jobs, session, persist, outcomePhrases, now, 
             </div>
           )}
           <button disabled={!outcome.trim() || actionBusy} onClick={submit} style={{ ...primaryBtn, width: "100%", marginTop: 16, justifyContent: "center", opacity: outcome.trim() && !actionBusy ? 1 : 0.4 }}>
-            <Send size={14} /> {needsAction ? (actionBusy ? "Submitting…" : "Resubmit for review") : (actionBusy ? "Getting your location…" : "Mark offsite & submit")}
+            <Send size={14} /> {
+              needsAction ? (actionBusy ? "Submitting…" : "Resubmit for review")
+              : isRandomPatrol ? (actionBusy ? "Getting your location…" : `Submit patrol ${currentPatrol?.index}${currentPatrol?.index === patrolsRequired ? " — finish job" : ""}`)
+              : (actionBusy ? "Getting your location…" : "Mark offsite & submit")
+            }
           </button>
         </div>
       )}
 
-      {submitted && (
+      {submitted && isRandomPatrol && (
+        <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ok)", fontSize: 12.5, fontWeight: 700 }}><CheckCircle2 size={14} /> All {patrolsRequired} patrols completed</div>
+          {patrolLogsArr.map((p) => (
+            <div key={p.index} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 3 }}>Patrol {p.index} of {patrolsRequired}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Onsite {fmtTime(p.onsiteTime)} — Offsite {p.offsiteTime ? fmtTime(p.offsiteTime) : "—"}</div>
+              {p.docketNo && <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Docket: {p.docketNo}</div>}
+              {p.outcomeNotes && <div style={{ fontSize: 12.5, marginTop: 4 }}>{p.outcomeNotes}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+      {submitted && !isRandomPatrol && (
         <div style={{ marginTop: 20, padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ok)", fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}><CheckCircle2 size={14} /> Submitted — onsite {fmtTime(job.onsiteTime)}, offsite {fmtTime(job.offsiteTime)}</div>
           <div style={{ fontSize: 12.5, color: "var(--text-dim)" }}>{job.outcomeNotes}</div>
