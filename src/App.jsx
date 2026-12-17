@@ -1772,7 +1772,7 @@ export default function SentrylinePrototype() {
           ) : session.role === "operator" ? (
             <OperatorView session={session} jobs={jobs} accounts={accounts} sites={sites} persistSites={persistSites} zones={zones} roster={roster} persistRoster={persistRoster} persist={persistJobs} now={now} companyName={companyName} logoUrl={logoUrl} monitoringCompanies={monitoringCompanies} bureaus={bureaus} />
           ) : session.role === "provider" ? (
-            <ProviderView session={session} jobs={jobs} persist={persistJobs} now={now} />
+            <ProviderView session={session} jobs={jobs} persist={persistJobs} now={now} roster={roster} companyName={companyName} logoUrl={logoUrl} />
           ) : (
             <PatrolmanView session={session} roster={roster} jobs={jobs} persist={persistJobs} outcomePhrases={outcomePhrases} now={now} companyName={companyName} logoUrl={logoUrl} />
           )}
@@ -7642,7 +7642,7 @@ function DetailRow({ icon: Icon, label, value }) {
    Control Room can't send to their own patrolmen (busy/unavailable)
 ---------------------------------------------------------------- */
 
-function ProviderView({ session, jobs, persist, now }) {
+function ProviderView({ session, jobs, persist, now, roster, companyName, logoUrl }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showIncidentForm, setShowIncidentForm] = useState(false);
   const [subTab, setSubTab] = useState("jobs");
@@ -7654,7 +7654,7 @@ function ProviderView({ session, jobs, persist, now }) {
   const selected = mine.find((j) => j.id === selectedId);
 
   if (selected) {
-    return <div style={{ padding: 20, maxWidth: 520 }}><JobDetailProvider job={selected} jobs={jobs} session={session} persist={persist} now={now} onBack={() => setSelectedId(null)} /></div>;
+    return <div style={{ padding: 20, maxWidth: 520 }}><JobDetailProvider job={selected} jobs={jobs} session={session} persist={persist} now={now} roster={roster} companyName={companyName} logoUrl={logoUrl} onBack={() => setSelectedId(null)} /></div>;
   }
 
   return (
@@ -7707,20 +7707,31 @@ function ProviderView({ session, jobs, persist, now }) {
   );
 }
 
-function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
+function JobDetailProvider({ job, jobs, session, persist, now, onBack, roster, companyName, logoUrl }) {
   const isCancelled = job.status === "cancelled";
   // Same "sent back for correction" semantics as JobDetailPatrolman — see
   // that component's own comment.
   const needsAction = job.status === "needsAction";
   const submitted = job.status !== "dispatched" && !needsAction && !isCancelled;
-  const initialDraft = !submitted && !isCancelled ? loadJobDraft(job.id) : null;
-  const [outcome, setOutcome] = useState(initialDraft?.outcome ?? job.outcomeNotes ?? "");
-  const [docketNo, setDocketNo] = useState(initialDraft?.docketNo ?? job.docketNo ?? "");
+  const isRandomPatrol = job.jobType === "randomPatrol";
+  const patrolLogsArr = job.patrolLogs || [];
+  const { completed: patrolsCompleted, required: patrolsRequired } = patrolProgress(job);
+  const patrolsDone = isRandomPatrol && patrolsRequired > 0 && patrolsCompleted >= patrolsRequired;
+  // Unlike the patrolman app (which marks "onsite" the moment it's typed,
+  // then submits an outcome separately), a provider has no GPS and always
+  // reports both times after the fact in one go — so there's no
+  // in-progress "currentPatrol" stub here, just a running count of how
+  // many passes are done and which index the next submission becomes.
+  const nextPatrolIndex = patrolsCompleted + 1;
+  const draftKey = isRandomPatrol ? (patrolsDone ? null : `${job.id}:p${nextPatrolIndex}`) : job.id;
+  const initialDraft = !submitted && !isCancelled && draftKey ? loadJobDraft(draftKey) : null;
+  const [outcome, setOutcome] = useState(initialDraft?.outcome ?? (isRandomPatrol ? "" : job.outcomeNotes ?? ""));
+  const [docketNo, setDocketNo] = useState(initialDraft?.docketNo ?? (isRandomPatrol ? "" : job.docketNo ?? ""));
   const [photos, setPhotos] = useState(initialDraft?.photos ?? []);
   // No GPS here — the provider isn't physically onsite, so both times are
   // whatever their own patrol reports back, typed in by hand.
-  const [onsiteInput, setOnsiteInput] = useState(initialDraft?.onsiteInput ?? (job.onsiteTime ? toLocalInputValue(job.onsiteTime) : ""));
-  const [offsiteInput, setOffsiteInput] = useState(initialDraft?.offsiteInput ?? (job.offsiteTime ? toLocalInputValue(job.offsiteTime) : ""));
+  const [onsiteInput, setOnsiteInput] = useState(initialDraft?.onsiteInput ?? (isRandomPatrol ? "" : (job.onsiteTime ? toLocalInputValue(job.onsiteTime) : "")));
+  const [offsiteInput, setOffsiteInput] = useState(initialDraft?.offsiteInput ?? (isRandomPatrol ? "" : (job.offsiteTime ? toLocalInputValue(job.offsiteTime) : "")));
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [submitError, setSubmitError] = useState(null);
@@ -7730,17 +7741,37 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
   const showToast = useToast();
 
   useEffect(() => {
-    if (job.photoCount > 0) fetchJobPhotos(job.id).then(setPhotos);
-  }, [job.id, job.photoCount]);
+    if (!isRandomPatrol && job.photoCount > 0) fetchJobPhotos(job.id).then(setPhotos);
+  }, [job.id, job.photoCount, isRandomPatrol]);
+
+  // Resets the outcome form once a pass is submitted — nextPatrolIndex
+  // (and so draftKey) moves on the moment job.patrolLogs grows, same
+  // pattern as JobDetailPatrolman's own reset effect.
+  useEffect(() => {
+    if (!isRandomPatrol) return;
+    const draft = draftKey ? loadJobDraft(draftKey) : null;
+    setOutcome(draft?.outcome ?? "");
+    setDocketNo(draft?.docketNo ?? "");
+    setPhotos(draft?.photos ?? []);
+    setOnsiteInput(draft?.onsiteInput ?? "");
+    setOffsiteInput(draft?.offsiteInput ?? "");
+    setSubmitError(null);
+    // eslint-disable-next-line
+  }, [draftKey, isRandomPatrol]);
 
   useEffect(() => {
+    if (isRandomPatrol) {
+      if (!draftKey) return;
+      const t = setTimeout(() => saveJobDraft(draftKey, { outcome, docketNo, photos, onsiteInput, offsiteInput }), 400);
+      return () => clearTimeout(t);
+    }
     if (submitted || isCancelled) {
       clearJobDraft(job.id);
       return;
     }
     const t = setTimeout(() => saveJobDraft(job.id, { outcome, docketNo, photos, onsiteInput, offsiteInput }), 400);
     return () => clearTimeout(t);
-  }, [job.id, submitted, isCancelled, outcome, docketNo, photos, onsiteInput, offsiteInput]);
+  }, [job.id, draftKey, isRandomPatrol, submitted, isCancelled, outcome, docketNo, photos, onsiteInput, offsiteInput]);
 
   // Plain file picker only — these are photos already taken by the
   // provider's own patrol and relayed back, not a fresh live capture, so
@@ -7801,6 +7832,31 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
         const resolved = resolvedById.has(localId) ? resolvedById.get(localId) : originalPath;
         return resolved ? { ...p, originalPath: resolved } : p;
       });
+
+      if (isRandomPatrol) {
+        const onsiteTime = fromLocalInputValue(onsiteInput);
+        const offsiteTime = fromLocalInputValue(offsiteInput);
+        const photoKey = `${job.id}:p${nextPatrolIndex}`;
+        // A provider reports both times at once, so (unlike the patrolman
+        // app) there's no earlier onsite-only stub to find and finish —
+        // this pass is created and completed in the same submission.
+        if (photosToSave.length > 0) await persistJobPhotos(photoKey, photosToSave);
+        const finishedEntry = { index: nextPatrolIndex, onsiteTime, offsiteTime, outcomeNotes: outcome.trim(), docketNo: docketNo.trim(), photoCount: photosToSave.length };
+        const newPatrolLogs = [...patrolLogsArr, finishedEntry];
+        const willCloseJob = newPatrolLogs.filter((p) => p.offsiteTime).length >= patrolsRequired;
+        const updated = jobs.map((j) => (j.id === job.id ? {
+          ...j,
+          patrolLogs: newPatrolLogs,
+          ...(willCloseJob ? { status: "submitted", offsiteTime } : {}),
+        } : j));
+        await persist(updated, { throwOnError: true });
+        clearJobDraft(photoKey);
+        sendPatrolBackupEmail(job, finishedEntry, photosToSave, companyName, now, logoUrl, roster, []).catch(() => {});
+        showToast(willCloseJob ? `Patrol ${finishedEntry.index} of ${patrolsRequired} submitted — job complete.` : `Patrol ${finishedEntry.index} of ${patrolsRequired} submitted.`);
+        if (willCloseJob) onBack();
+        return;
+      }
+
       if (photosToSave.length > 0) await persistJobPhotos(job.id, photosToSave);
       const updated = jobs.map((j) => (j.id === job.id ? {
         ...j,
@@ -7866,7 +7922,7 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
         </div>
       )}
 
-      {!submitted && !isCancelled && job.acknowledgedAt && (
+      {!submitted && !isCancelled && job.acknowledgedAt && !patrolsDone && (
         <div style={{ marginTop: 20 }}>
           {needsAction && (
             <div style={{ padding: 12, borderRadius: 8, border: "1px solid var(--breach)", background: "#FEF2F2", marginBottom: 14 }}>
@@ -7881,7 +7937,12 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
               )}
             </div>
           )}
-          <SectionTitle icon={CheckCircle2} title={needsAction ? "Update outcome" : "Submit outcome"} small />
+          {isRandomPatrol && (
+            <div style={{ fontSize: 11.5, color: "var(--ok)", marginBottom: 10 }}>
+              {patrolsCompleted} of {patrolsRequired} patrols completed{job.patrolWindowEnd ? ` — complete by ${fmtDateTime(job.patrolWindowEnd)}` : ""}
+            </div>
+          )}
+          <SectionTitle icon={CheckCircle2} title={needsAction ? "Update outcome" : isRandomPatrol ? `Submit patrol ${nextPatrolIndex} of ${patrolsRequired}` : "Submit outcome"} small />
           <Field label="Onsite time">
             <input type="datetime-local" value={onsiteInput} onChange={(e) => setOnsiteInput(e.target.value)} style={selectStyle} />
           </Field>
@@ -7913,12 +7974,29 @@ function JobDetailProvider({ job, jobs, session, persist, now, onBack }) {
             </div>
           )}
           <button disabled={!canSubmit || actionBusy} onClick={submit} style={{ ...primaryBtn, width: "100%", marginTop: 16, justifyContent: "center", opacity: canSubmit && !actionBusy ? 1 : 0.4 }}>
-            <Send size={14} /> {needsAction ? (actionBusy ? "Submitting…" : "Resubmit for review") : (actionBusy ? "Submitting…" : "Submit")}
+            <Send size={14} /> {
+              needsAction ? (actionBusy ? "Submitting…" : "Resubmit for review")
+              : isRandomPatrol ? (actionBusy ? "Submitting…" : `Submit patrol ${nextPatrolIndex}${nextPatrolIndex === patrolsRequired ? " — finish job" : ""}`)
+              : (actionBusy ? "Submitting…" : "Submit")
+            }
           </button>
         </div>
       )}
 
-      {submitted && (
+      {submitted && isRandomPatrol && (
+        <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ok)", fontSize: 12.5, fontWeight: 700 }}><CheckCircle2 size={14} /> All {patrolsRequired} patrols completed</div>
+          {patrolLogsArr.map((p) => (
+            <div key={p.index} style={{ padding: 12, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 3 }}>Patrol {p.index} of {patrolsRequired}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Onsite {fmtTime(p.onsiteTime)} — Offsite {p.offsiteTime ? fmtTime(p.offsiteTime) : "—"}</div>
+              {p.docketNo && <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Docket: {p.docketNo}</div>}
+              {p.outcomeNotes && <div style={{ fontSize: 12.5, marginTop: 4 }}>{p.outcomeNotes}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+      {submitted && !isRandomPatrol && (
         <div style={{ marginTop: 20, padding: 14, borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, color: "var(--ok)", fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}><CheckCircle2 size={14} /> Submitted — onsite {fmtTime(job.onsiteTime)}, offsite {fmtTime(job.offsiteTime)}</div>
           <div style={{ fontSize: 12.5, color: "var(--text-dim)" }}>{job.outcomeNotes}</div>
