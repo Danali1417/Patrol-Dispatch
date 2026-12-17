@@ -2080,7 +2080,7 @@ function PatrolProgressChip({ job }) {
 // only ever actually reflected the very last pass. Photos are fetched on
 // demand per pass (not all N eagerly) since most of the time nobody opens
 // more than one or two to check.
-function RandomPatrolHistory({ job }) {
+function RandomPatrolHistory({ job, onSavePatrol }) {
   const [openIndex, setOpenIndex] = useState(null);
   const [photosByIndex, setPhotosByIndex] = useState({});
   const patrols = job.patrolLogs || [];
@@ -2098,49 +2098,121 @@ function RandomPatrolHistory({ job }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      {[...patrols].reverse().map((p) => {
-        const done = !!p.offsiteTime;
-        const open = openIndex === p.index;
-        return (
-          <div key={p.index} style={{ borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
-            <button
-              onClick={() => toggle(p)}
-              style={{ width: "100%", textAlign: "left", padding: "10px 12px", background: "none", border: "none", cursor: "pointer", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}
-            >
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 700 }}>Patrol {p.index} of {job.patrolsRequired || 0}</div>
-                <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                  Onsite {fmtDateTime(p.onsiteTime)}{done ? ` — Offsite ${fmtDateTime(p.offsiteTime)}` : " — in progress"}
-                </div>
-              </div>
-              <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: done ? "var(--ok)" : "var(--warn)" }}>{done ? "Submitted" : "Onsite"}</span>
-            </button>
-            {open && (
-              <div style={{ padding: "0 12px 12px" }}>
-                {p.docketNo && <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 4 }}>Docket: {p.docketNo}</div>}
-                {p.outcomeNotes && <div style={{ fontSize: 12.5, whiteSpace: "pre-wrap", marginBottom: 8 }}>{p.outcomeNotes}</div>}
-                {!done && <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>Not yet submitted by the patrolman.</div>}
-                {p.photoCount > 0 && (
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    {!photosByIndex[p.index] ? (
-                      <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Loading photos…</div>
-                    ) : (
-                      photosByIndex[p.index].map((ph, i) => (
-                        <img
-                          key={i} src={ph.dataUrl} alt="patrol evidence"
-                          onClick={() => openDataUrlImage(ph.dataUrl)}
-                          title="Click to open full size in a new tab"
-                          style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)", cursor: "pointer" }}
-                        />
-                      ))
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+      {[...patrols].reverse().map((p) => (
+        <RandomPatrolRow
+          key={p.index} job={job} patrol={p}
+          open={openIndex === p.index} onToggle={() => toggle(p)}
+          photos={photosByIndex[p.index]} onSave={onSavePatrol}
+        />
+      ))}
+    </div>
+  );
+}
+
+// One patrol pass, expandable to show its own onsite/offsite/outcome/
+// docket/photos, with an inline "Edit" for Control Room to correct an
+// already-submitted pass — e.g. a docket typo, or a finding that needs
+// amending — without needing to wait for (or reopen) the whole job.
+// Doesn't re-send that pass's backup email on a correction, same as
+// editing a normal job's outcome after it's already been through
+// EmailModal: the correction is saved and logged, not re-emailed.
+function RandomPatrolRow({ job, patrol: p, open, onToggle, photos, onSave }) {
+  const done = !!p.offsiteTime;
+  const [editing, setEditing] = useState(false);
+  const [outcomeEdit, setOutcomeEdit] = useState(p.outcomeNotes || "");
+  const [docketEdit, setDocketEdit] = useState(p.docketNo || "");
+  const [onsiteEdit, setOnsiteEdit] = useState(toLocalInputValue(p.onsiteTime));
+  const [offsiteEdit, setOffsiteEdit] = useState(p.offsiteTime ? toLocalInputValue(p.offsiteTime) : "");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setOutcomeEdit(p.outcomeNotes || "");
+    setDocketEdit(p.docketNo || "");
+    setOnsiteEdit(toLocalInputValue(p.onsiteTime));
+    setOffsiteEdit(p.offsiteTime ? toLocalInputValue(p.offsiteTime) : "");
+    setEditing(false);
+    // eslint-disable-next-line
+  }, [p.outcomeNotes, p.docketNo, p.onsiteTime, p.offsiteTime]);
+
+  async function save() {
+    setBusy(true);
+    try {
+      await onSave({
+        ...p,
+        outcomeNotes: outcomeEdit.trim(),
+        docketNo: docketEdit.trim(),
+        onsiteTime: fromLocalInputValue(onsiteEdit),
+        offsiteTime: offsiteEdit ? fromLocalInputValue(offsiteEdit) : p.offsiteTime,
+      });
+      setEditing(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ borderRadius: 8, border: "1px solid var(--border)", background: "var(--panel)" }}>
+      <button
+        onClick={onToggle}
+        style={{ width: "100%", textAlign: "left", padding: "10px 12px", background: "none", border: "none", cursor: "pointer", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}
+      >
+        <div>
+          <div style={{ fontSize: 12.5, fontWeight: 700 }}>Patrol {p.index} of {job.patrolsRequired || 0}</div>
+          <div style={{ fontSize: 11, color: "var(--text-dim)" }}>
+            Onsite {fmtDateTime(p.onsiteTime)}{done ? ` — Offsite ${fmtDateTime(p.offsiteTime)}` : " — in progress"}
           </div>
-        );
-      })}
+        </div>
+        <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: done ? "var(--ok)" : "var(--warn)" }}>{done ? "Submitted" : "Onsite"}</span>
+      </button>
+      {open && (
+        <div style={{ padding: "0 12px 12px" }}>
+          {!editing ? (
+            <>
+              {p.docketNo && <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 4 }}>Docket: {p.docketNo}</div>}
+              {p.outcomeNotes && <div style={{ fontSize: 12.5, whiteSpace: "pre-wrap", marginBottom: 8 }}>{p.outcomeNotes}</div>}
+              {!done && <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginBottom: 8 }}>Not yet submitted by the patrolman.</div>}
+              {p.photoCount > 0 && (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                  {!photos ? (
+                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>Loading photos…</div>
+                  ) : (
+                    photos.map((ph, i) => (
+                      <img
+                        key={i} src={ph.dataUrl} alt="patrol evidence"
+                        onClick={() => openDataUrlImage(ph.dataUrl)}
+                        title="Click to open full size in a new tab"
+                        style={{ width: 84, height: 84, objectFit: "cover", borderRadius: 6, border: "1px solid var(--border)", cursor: "pointer" }}
+                      />
+                    ))
+                  )}
+                </div>
+              )}
+              {done && onSave && (
+                <button onClick={() => setEditing(true)} style={{ ...secondaryBtn, padding: "4px 10px", fontSize: 11.5 }}>Edit this patrol</button>
+              )}
+            </>
+          ) : (
+            <>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
+                <Field label="Onsite time" style={{ marginBottom: 0 }}>
+                  <input type="datetime-local" value={onsiteEdit} onChange={(e) => setOnsiteEdit(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+                </Field>
+                <Field label="Offsite time" style={{ marginBottom: 0 }}>
+                  <input type="datetime-local" value={offsiteEdit} onChange={(e) => setOffsiteEdit(e.target.value)} style={{ ...selectStyle, fontSize: 12 }} />
+                </Field>
+              </div>
+              <UpperTextarea rows={3} value={outcomeEdit} onChange={setOutcomeEdit} style={{ ...selectStyle, resize: "vertical", marginBottom: 8 }} />
+              <Field label="Docket number">
+                <input value={docketEdit} onChange={(e) => setDocketEdit(e.target.value)} style={selectStyle} />
+              </Field>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button onClick={() => setEditing(false)} style={{ ...secondaryBtn, padding: "5px 10px", fontSize: 11.5 }}>Cancel</button>
+                <button onClick={save} disabled={busy} style={{ ...primaryBtn, padding: "5px 10px", fontSize: 11.5 }}>{busy ? "Saving…" : "Save correction"}</button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -3584,6 +3656,16 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
     return update({ ...patch, activityLog: [...(job.activityLog || []), logEntry(session, action, detail)] }, opts);
   }
 
+  // Saves a correction to one already-submitted Random Patrol pass (see
+  // RandomPatrolHistory/RandomPatrolRow) — replaces just that entry in
+  // patrolLogs. Doesn't re-send that pass's backup email: same convention
+  // as correcting a normal job's outcome after it's already been through
+  // EmailModal, where the fix is saved and logged, not re-emailed.
+  function savePatrolEdit(updatedEntry) {
+    const newPatrolLogs = (job.patrolLogs || []).map((p) => (p.index === updatedEntry.index ? updatedEntry : p));
+    return logAction("Patrol result corrected", `Patrol ${updatedEntry.index} of ${job.patrolsRequired || 0}`, { patrolLogs: newPatrolLogs });
+  }
+
   // A Response job reaching a closed-with-results state — "Mark reviewed",
   // or going straight from "submitted" to "emailed" via "Prepare client
   // email" (both routes exist, see the buttons below) — is the one moment
@@ -4120,9 +4202,13 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
         </div>
       )}
 
-      {job.status === "dispatched" && job.jobType === "randomPatrol" && (
-        <div style={{ marginTop: 18, color: "var(--text-dim)", fontSize: 13 }}>
-          {patrolProgress(job).completed} of {job.patrolsRequired} patrols completed{job.patrolWindowEnd ? ` — due by ${fmtDateTime(job.patrolWindowEnd)}` : ""}.
+      {job.jobType === "randomPatrol" && job.status !== "cancelled" && (
+        <div style={{ marginTop: 18 }}>
+          <SectionTitle icon={RotateCcw} title="Random patrols" small />
+          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
+            {patrolProgress(job).completed} of {job.patrolsRequired || 0} patrols completed{job.patrolWindowEnd ? ` — due by ${fmtDateTime(job.patrolWindowEnd)}` : ""}. Each pass below has its own onsite/offsite time, outcome, docket and photos, and already emailed its own backup the moment it was submitted — open one to review or correct it, no need to wait for the whole job to finish.
+          </div>
+          <RandomPatrolHistory job={job} onSavePatrol={savePatrolEdit} />
         </div>
       )}
       {job.status === "dispatched" && job.jobType !== "randomPatrol" && !job.onsiteTime && <div style={{ marginTop: 18, color: "var(--text-dim)", fontSize: 13 }}>Waiting on patrolman to arrive onsite.</div>}
@@ -4175,12 +4261,9 @@ function JobDetailOperator({ job, jobs, patrolmen, providers, roster, session, p
             </div>
           )}
           {job.jobType === "randomPatrol" ? (
-            <>
-              <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
-                {patrolProgress(job).completed} of {job.patrolsRequired || 0} patrols completed — each pass below has its own onsite/offsite time, outcome, docket and photos, and already emailed its own backup the moment it was submitted.
-              </div>
-              <RandomPatrolHistory job={job} />
-            </>
+            <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 10 }}>
+              All {job.patrolsRequired || 0} patrols completed — see the Random patrols section above for each pass's own result, photos and docket, and to correct one if needed.
+            </div>
           ) : (
             <>
               <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 6 }}>
