@@ -361,12 +361,17 @@ function latestTouch(job) {
     if (t > latest) latest = t;
   }
   // Random Patrol jobs (see App.jsx) can update only this array — logging
-  // patrol 2+ leaves every top-level ISO field unchanged from patrol 1 —
-  // so without this, a concurrent stale write could win the merge above
-  // and silently drop an already-logged patrol.
+  // a new pass, or submitting an existing pass's outcome (which stamps
+  // offsiteTime onto an entry already in this array, often well after its
+  // onsite time), both leave every top-level ISO field unchanged — so
+  // without this, a concurrent stale write could win the merge above and
+  // silently drop an already-logged or already-submitted patrol.
   for (const p of job.patrolLogs || []) {
-    const t = p?.time ? Date.parse(p.time) : NaN;
-    if (t > latest) latest = t;
+    const onsite = p?.onsiteTime || p?.time;
+    const onsiteMs = onsite ? Date.parse(onsite) : NaN;
+    const offsiteMs = p?.offsiteTime ? Date.parse(p.offsiteTime) : NaN;
+    if (onsiteMs > latest) latest = onsiteMs;
+    if (offsiteMs > latest) latest = offsiteMs;
   }
   return latest;
 }
