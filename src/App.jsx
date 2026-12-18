@@ -2805,6 +2805,7 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
   const [showBulkCancelForm, setShowBulkCancelForm] = useState(false);
   const [bulkCancelReason, setBulkCancelReason] = useState("");
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [showBulkRename, setShowBulkRename] = useState(false);
   const showToast = useToast();
 
   function toggleSelectMode() {
@@ -2917,6 +2918,9 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
           <Time24Input value={timeTo} onChange={(e) => setTimeTo(e.target.value)} style={{ ...selectStyle, background: "var(--panel)", width: 120 }} />
         </Field>
         {hasFilter && <button onClick={clearFilters} style={{ ...secondaryBtn, marginBottom: 0 }}><X size={13} /> Clear filters</button>}
+        {lockedStatus === "scheduled" && persist && (
+          <button onClick={() => setShowBulkRename(true)} style={{ ...secondaryBtn, marginBottom: 0 }}><Pencil size={13} /> Bulk edit job number</button>
+        )}
       </div>
 
       {canBulkCancel && (
@@ -2953,6 +2957,10 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
             <button onClick={() => setShowBulkCancelForm(false)} disabled={bulkBusy} style={secondaryBtn}>Never mind</button>
           </div>
         </div>
+      )}
+
+      {showBulkRename && (
+        <BulkRenameJobNumberModal jobs={jobs} persist={persist} session={session} onClose={() => setShowBulkRename(false)} />
       )}
 
       {visible.length === 0 && archiveMatches.length === 0 && (
@@ -3013,6 +3021,80 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// Fixes a mistake made once but typed into every occurrence of a
+// multi-date "Add another date" schedule (e.g. the same wrong client
+// reference number copied down all 38 rows) — scoped to scheduled jobs
+// only, matched by their current (exact, case-insensitive) job number,
+// so it can't accidentally touch a live/closed job that just happens to
+// share a number. Each renamed job gets its own activity-log entry.
+function BulkRenameJobNumberModal({ jobs, persist, session, onClose }) {
+  const [oldNumber, setOldNumber] = useState("");
+  const [newNumber, setNewNumber] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const showToast = useToast();
+
+  const matches = oldNumber.trim()
+    ? jobs.filter((j) => j.status === "scheduled" && j.jobNumber.trim().toUpperCase() === oldNumber.trim().toUpperCase())
+    : [];
+  const canApply = oldNumber.trim() && newNumber.trim() && oldNumber.trim().toUpperCase() !== newNumber.trim().toUpperCase() && matches.length > 0;
+
+  async function apply() {
+    if (!canApply) return;
+    setBusy(true);
+    setError("");
+    try {
+      const matchIds = new Set(matches.map((j) => j.id));
+      const updated = jobs.map((j) => (matchIds.has(j.id) ? {
+        ...j,
+        jobNumber: newNumber.trim(),
+        activityLog: [...(j.activityLog || []), logEntry(session, "Job number corrected", `${j.jobNumber} → ${newNumber.trim()} (bulk edit)`)],
+      } : j));
+      await persist(updated, { throwOnError: true });
+      showToast(`Updated ${matches.length} scheduled job${matches.length === 1 ? "" : "s"} to ${newNumber.trim()}.`);
+      onClose();
+    } catch (e) {
+      setError(e.message || "Couldn't update — try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000000aa", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 }}>
+      <div style={{ background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 10, width: 420, maxWidth: "90%", padding: 20 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <SectionTitle icon={Pencil} title="Bulk edit job number" small />
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-dim)", cursor: "pointer" }}><X size={16} /></button>
+        </div>
+        <div style={{ fontSize: 12.5, color: "var(--text-dim)", marginBottom: 14 }}>
+          Changes the job number on every scheduled job that currently has it — handy after a typo got copied across a whole month of dates. Only jobs still in Scheduled jobs are touched; anything already dispatched or closed is left alone.
+        </div>
+        <Field label="Current job number (on the scheduled jobs to fix)">
+          <input value={oldNumber} onChange={(e) => setOldNumber(e.target.value)} placeholder="e.g. 433347" style={selectStyle} autoFocus />
+        </Field>
+        <Field label="Correct job number">
+          <input value={newNumber} onChange={(e) => setNewNumber(e.target.value)} placeholder="e.g. 433345" style={selectStyle} />
+        </Field>
+        <div style={{ fontSize: 12, color: oldNumber.trim() && matches.length === 0 ? "var(--warn)" : "var(--text-dim)", marginBottom: 14 }}>
+          {oldNumber.trim() ? `${matches.length} scheduled job${matches.length === 1 ? "" : "s"} currently ${matches.length === 1 ? "has" : "have"} "${oldNumber.trim()}".` : "Type the wrong number above to see how many scheduled jobs match."}
+        </div>
+        {error && <div style={{ color: "var(--breach)", fontSize: 12.5, marginBottom: 12 }}>{error}</div>}
+        <div style={{ display: "flex", gap: 8 }}>
+          <button onClick={onClose} style={secondaryBtn}>Cancel</button>
+          <button
+            onClick={apply}
+            disabled={!canApply || busy}
+            style={{ ...primaryBtn, flex: 1, justifyContent: "center", opacity: canApply && !busy ? 1 : 0.5, cursor: canApply && !busy ? "pointer" : "not-allowed" }}
+          >
+            {busy ? "Updating…" : `Update ${matches.length || ""} job${matches.length === 1 ? "" : "s"}`}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
