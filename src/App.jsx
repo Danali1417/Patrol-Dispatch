@@ -3093,7 +3093,22 @@ function NewJobForm({ jobs, sites, persistSites, zones, patrolmen, providers, ro
         }))
       : [];
     const newJobs = [primaryJob, ...extraJobs];
-    await persist([...jobs, ...newJobs]);
+    // throwOnError: a dispatch is the single most consequential write in
+    // this app — without this, persist()'s default optimistic path shows
+    // the job as sent (success toast, form cleared, onCreated navigates
+    // away) the instant it's called, even if the actual save to the server
+    // silently failed. The very next poll (every ~15s, on every signed-in
+    // device, including this one) then overwrites local state with the
+    // server's real ops:jobs — which never had the job — and it vanishes
+    // from the board with no error ever shown. That's exactly how a job
+    // can look dispatched to the operator who sent it and then disappear
+    // minutes later with nothing in the activity log to explain why.
+    try {
+      await persist([...jobs, ...newJobs], { throwOnError: true });
+    } catch (e) {
+      showToast(`Couldn't ${isActuallyScheduled ? "schedule" : "dispatch"} — check your connection and try again. Nothing was sent.`, "error");
+      return;
+    }
     if (isActuallyScheduled) {
       showToast(
         newJobs.length > 1
