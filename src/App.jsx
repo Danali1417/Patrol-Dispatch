@@ -4911,6 +4911,9 @@ function ScheduledJobView({ job, jobs, patrolmen, providers, roster, session, pe
   const [scheduledForInput, setScheduledForInput] = useState(toLocalInputValue(job.scheduledFor));
   const [attendanceTimeInput, setAttendanceTimeInput] = useState(toLocalInputValue(job.attendanceTime));
   const [description, setDescription] = useState(job.description || "");
+  const isRandomPatrol = job.jobType === "randomPatrol";
+  const [patrolsRequired, setPatrolsRequired] = useState(job.patrolsRequired || 1);
+  const [patrolDurationHours, setPatrolDurationHours] = useState(job.patrolDurationHours || 1);
   const [showCancelForm, setShowCancelForm] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -4927,7 +4930,8 @@ function ScheduledJobView({ job, jobs, patrolmen, providers, roster, session, pe
   const assignee = patrolmen.find((p) => p.loginName === assigneeId) || providers.find((p) => p.loginName === assigneeId);
   const scheduledForIso = fromLocalInputValue(scheduledForInput);
   const attendanceTimeIso = fromLocalInputValue(attendanceTimeInput);
-  const canSave = assigneeId && scheduledForIso && attendanceTimeIso && description.trim();
+  const canSave = assigneeId && scheduledForIso && attendanceTimeIso && description.trim()
+    && (!isRandomPatrol || (patrolsRequired > 0 && patrolDurationHours > 0));
   // Compared via the same "local" string form the inputs themselves hold
   // (see toLocalInputValue/fromLocalInputValue's own comment and
   // saveTimes()'s onsiteChanged/offsiteChanged above) rather than two ISO
@@ -4937,7 +4941,9 @@ function ScheduledJobView({ job, jobs, patrolmen, providers, roster, session, pe
   const scheduledForChanged = scheduledForInput !== toLocalInputValue(job.scheduledFor);
   const attendanceTimeChanged = attendanceTimeInput !== toLocalInputValue(job.attendanceTime);
   const descriptionChanged = description.trim() !== (job.description || "");
-  const hasChanges = assigneeChanged || scheduledForChanged || attendanceTimeChanged || descriptionChanged;
+  const patrolsRequiredChanged = isRandomPatrol && Number(patrolsRequired) !== (job.patrolsRequired || 0);
+  const patrolDurationChanged = isRandomPatrol && Number(patrolDurationHours) !== (job.patrolDurationHours || 0);
+  const hasChanges = assigneeChanged || scheduledForChanged || attendanceTimeChanged || descriptionChanged || patrolsRequiredChanged || patrolDurationChanged;
 
   async function saveChanges() {
     if (!canSave || busy || !hasChanges) return;
@@ -4962,6 +4968,19 @@ function ScheduledJobView({ job, jobs, patrolmen, providers, roster, session, pe
     if (descriptionChanged) {
       changes.push("Description updated");
       patch.description = description.trim();
+    }
+    if (patrolsRequiredChanged) {
+      changes.push(`Patrols required ${job.patrolsRequired || 0} → ${patrolsRequired}`);
+      patch.patrolsRequired = Number(patrolsRequired);
+    }
+    // patrolWindowEnd depends on both the pop-up time and the duration, so
+    // it's recomputed whenever either one changes — not just when duration
+    // itself does — using whichever pop-up time is about to be saved.
+    if (patrolDurationChanged || scheduledForChanged) {
+      const newWindowEnd = new Date(new Date(scheduledForIso).getTime() + Number(patrolDurationHours) * 3600000).toISOString();
+      if (patrolDurationChanged) changes.push(`Patrol duration ${job.patrolDurationHours || 0}h → ${patrolDurationHours}h`);
+      patch.patrolDurationHours = Number(patrolDurationHours);
+      patch.patrolWindowEnd = newWindowEnd;
     }
     if (!changes.length) return;
     setBusy(true);
@@ -5035,6 +5054,17 @@ function ScheduledJobView({ job, jobs, patrolmen, providers, roster, session, pe
           <input type="datetime-local" value={attendanceTimeInput} onChange={(e) => setAttendanceTimeInput(e.target.value)} style={selectStyle} />
         </Field>
       </div>
+
+      {isRandomPatrol && (
+        <div style={{ display: "flex", gap: 12 }}>
+          <Field label="Patrols required" style={{ flex: 1 }}>
+            <input type="number" min={1} value={patrolsRequired} onChange={(e) => setPatrolsRequired(Math.max(1, parseInt(e.target.value, 10) || 1))} style={selectStyle} />
+          </Field>
+          <Field label="Patrol duration (hours)" style={{ flex: 1 }}>
+            <input type="number" min={1} value={patrolDurationHours} onChange={(e) => setPatrolDurationHours(Math.max(1, parseInt(e.target.value, 10) || 1))} style={selectStyle} />
+          </Field>
+        </div>
+      )}
 
       <Field label="Assigned patrolman">
         <select value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)} style={selectStyle}>
