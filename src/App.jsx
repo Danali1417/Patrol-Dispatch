@@ -2821,6 +2821,11 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
       return next;
     });
   }
+  // throwOnError — same reasoning as doDispatch's own fix: without it, a
+  // failed save here would still flip these jobs to "cancelled" on screen
+  // (persist's default optimistic path) even though nothing was actually
+  // saved, only to silently revert on the next poll with no explanation —
+  // the mirror image of a job that looks dispatched and then vanishes.
   async function confirmBulkCancel() {
     if (bulkBusy || selectedIds.size === 0) return;
     setBulkBusy(true);
@@ -2839,7 +2844,13 @@ function Board({ jobs, now, onSelect, lockedStatus, roster, persist, session }) 
       };
     });
     const count = selectedIds.size;
-    await persist(updated);
+    try {
+      await persist(updated, { throwOnError: true });
+    } catch (e) {
+      setBulkBusy(false);
+      showToast("Couldn't cancel — check your connection and try again. Nothing was changed.", "error");
+      return;
+    }
     setBulkBusy(false);
     showToast(`${count} scheduled job${count === 1 ? "" : "s"} cancelled.`);
     setSelectMode(false);
